@@ -11,10 +11,18 @@ struct Color { float r{}, g{}, b{}, a{1}; };
 struct Vertex { float x{}, y{}, u{}, v{}, r{}, g{}, b{}, a{}; };
 class Renderer {
     struct Glyph { float u0{}, v0{}, u1{}, v1{}, width{}, height{}, advance{}; };
+    struct BodySurface {
+        std::array<std::array<float,4>,JointCount> joints{};
+        Color tint;
+        std::array<float,4> shape{};
+    };
+    struct BodyDraw { BodySurface surface; std::size_t firstVertex{}; };
     ID3D11Device* device_{};
     ID3D11DeviceContext* context_{};
     ID3D11VertexShader* vertexShader_{};
     ID3D11PixelShader* pixelShader_{};
+    ID3D11PixelShader* bodyShader_{};
+    ID3D11Buffer* bodyConstants_{};
     ID3D11InputLayout* layout_{};
     ID3D11Buffer* vertices_{};
     ID3D11ShaderResourceView* atlas_{};
@@ -24,6 +32,7 @@ class Renderer {
     ID3D11RasterizerState* raster_{};
     std::array<Glyph,225> glyphs_{};
     std::vector<Vertex> batch_;
+    std::vector<BodyDraw> bodies_;
     std::size_t capacity_{};
     float width_{}, height_{};
     bool font();

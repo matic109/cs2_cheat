@@ -2,7 +2,7 @@
 /bin/
 /build/
 /out/
-/dist/
+/dist/*
 /artifacts/
 *.exe
 *.dll
@@ -68,3 +68,14 @@ _netrc
 *.p12
 id_rsa*
 id_ed25519*
+
+# Publish only the newest minimal runtime package with public default settings.
+!/dist/Matictf/
+/dist/Matictf/*
+!/dist/Matictf/Matictf.exe
+!/dist/Matictf/CS2Internal.Loader.exe
+!/dist/Matictf/CS2Internal.dll
+!/dist/Matictf/offsets.ini
+!/dist/Matictf/settings.ini
+!/dist/Matictf/MinHook-LICENSE.txt
+!/dist/Matictf/README.md

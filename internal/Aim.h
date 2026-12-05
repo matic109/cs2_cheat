@@ -10,6 +10,7 @@ struct AimTarget {
     std::uintptr_t pawn{};
     std::size_t joint{};
     float score{};
+    bool preferred{true};
 };
 constexpr int VisualRowCount = 9;
 constexpr int AimRowCount = 15;
@@ -17,8 +18,12 @@ const char* aimPartName(unsigned part);
 bool aimKeyAllowed(int key);
 std::string aimKeyName(int key);
 std::vector<AimTarget> aimCandidates(const Frame& frame, const Settings& settings, float width, float height);
+std::vector<AimTarget> aimTrackingCandidates(const Frame& frame, const Settings& settings, float width, float height);
 bool chooseAimTarget(const std::vector<AimTarget>& candidates, bool wallCheck,
-    const std::function<bool(const AimTarget&)>& visible, AimTarget& result);
+    const std::function<bool(AimTarget&)>& visible, AimTarget& result);
+enum class AimTracking { None, Direct, Visible };
+AimTracking chooseTrackingTarget(const std::vector<AimTarget>& candidates, bool wallCheck, bool depthAvailable,
+    const std::function<bool(AimTarget&)>& visible, AimTarget& result);
 bool cameraOrigin(const std::array<float,16>& matrix, Vec3& result);
 
 class AimActivation {
@@ -27,6 +32,8 @@ class AimActivation {
     bool toggle_{};
 public:
     void reset();
+    void suspend();
+    bool latched() const { return latched_; }
     bool update(const AimSettings& settings, bool down, bool permitted);
 };
 class AimMotion {

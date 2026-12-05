@@ -6,6 +6,7 @@
 #include "MenuInput.h"
 #include "MinHook.h"
 #include <dxgi1_2.h>
+#include <d3d11_1.h>
 #include <atomic>
 #include <exception>
 #include <tlhelp32.h>
@@ -15,18 +16,40 @@ using Present = HRESULT (STDMETHODCALLTYPE*)(IDXGISwapChain*,UINT,UINT);
 using Present1 = HRESULT (STDMETHODCALLTYPE*)(IDXGISwapChain1*,UINT,UINT,const DXGI_PRESENT_PARAMETERS*);
 using SetTargets = void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*,UINT,ID3D11RenderTargetView* const*,ID3D11DepthStencilView*);
 using SetTargetsAndUavs = void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*,UINT,ID3D11RenderTargetView* const*,ID3D11DepthStencilView*,UINT,UINT,ID3D11UnorderedAccessView* const*,const UINT*);
+using ClearDepth = void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*,ID3D11DepthStencilView*,UINT,FLOAT,UINT8);
+using ClearView = void (STDMETHODCALLTYPE*)(ID3D11DeviceContext1*,ID3D11View*,const FLOAT*,const D3D11_RECT*,UINT);
 Present originalPresent{};
 Present1 originalPresent1{};
 SetTargets originalSetTargets{};
 SetTargetsAndUavs originalSetTargetsAndUavs{};
 SetTargets originalDeferredTargets{};
 SetTargetsAndUavs originalDeferredTargetsAndUavs{};
+ClearDepth originalClearDepth{}, originalDeferredClearDepth{};
+ClearView originalClearView{}, originalDeferredClearView{};
+struct DrawHooks {
+    using Indexed = void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*,UINT,UINT,INT);
+    using Plain = void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*,UINT,UINT);
+    using IndexedInstances = void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*,UINT,UINT,UINT,INT,UINT);
+    using Instances = void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*,UINT,UINT,UINT,UINT);
+    using Auto = void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*);
+    using Indirect = void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*,ID3D11Buffer*,UINT);
+    using Viewports = void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*,UINT,const D3D11_VIEWPORT*);
+    using DepthState = void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*,ID3D11DepthStencilState*,UINT);
+    std::array<void*,9> addresses{};
+    Indexed indexed{}; Plain plain{}; IndexedInstances indexedInstances{}; Instances instances{};
+    Auto automatic{}; Indirect indexedIndirect{}, indirect{};
+    Viewports viewports{}; DepthState depthState{};
+} immediateDraw, deferredDraw;
 void* presentAddress{};
 void* present1Address{};
 void* setTargetsAddress{};
 void* setTargetsAndUavsAddress{};
 void* deferredTargetsAddress{};
 void* deferredTargetsAndUavsAddress{};
+void* clearDepthAddress{};
+void* deferredClearDepthAddress{};
+void* clearViewAddress{};
+void* deferredClearViewAddress{};
 HMODULE self{};
 HANDLE stopEvent{}, frameEvent{}, settingsEvent{}, reloadEvent{}, menuEvent{}, statusMapping{};
 struct SharedStatus { volatile LONG sequence{}; DWORD version{2}; ULONGLONG tick{}; char text[512]{}; };
@@ -49,6 +72,9 @@ cs2::MenuPointer menuPointer;
 bool configured{};
 std::string status{"Waiting for a map."};
 std::string aimStatus{"Aim helper disabled."};
+std::string lastDepthStatus;
+ULONGLONG lastDepthLogTick{};
+ULONGLONG lastAimDepthLogTick{};
 std::array<bool,256> keys{};
 std::array<bool,256> edges{};
 LARGE_INTEGER aimClock{}, clockFrequency{};
@@ -110,13 +136,14 @@ void reload() {
 bool pressed(int key) {
     return edges[static_cast<std::size_t>(key)];
 }
-void resetAim();
+void clearAimMotion();
+void pauseAim();
 void menuResult(const cs2::MenuResult& result) {
     if (result.changed) {
-        resetAim();
+        clearAimMotion();
         if (!cs2::saveSettings(directory+L"settings.ini",settings)) status = "Settings could not be saved.";
     }
-    if (result.reload) { reload(); resetAim(); }
+    if (result.reload) { reload(); clearAimMotion(); }
     if (result.unload) { stopping.store(true); SetEvent(stopEvent); }
 }
 void input() {
@@ -126,7 +153,7 @@ void input() {
     }
     bool changed = false;
     if (pressed(VK_END)) { stopping.store(true); SetEvent(stopEvent); return; }
-    if (pressed(VK_INSERT)) { menu.toggle(); resetAim(); }
+    if (pressed(VK_INSERT)) { menu.toggle(); pauseAim(); }
     if (menu.state().binding) {
         for (int key = 1; key < 255; ++key) if (pressed(key)) {
             changed = menu.bind(settings,key);
@@ -146,8 +173,11 @@ void input() {
     for (std::size_t i = 0; i < std::size(virtualKeys); ++i) if (pressed(virtualKeys[i])) menuResult(menu.key(settings,menuKeys[i]));
     menuResult({changed,false,false});
 }
-void resetAim() {
-    aimActivation.reset(); aimMotion.reset(); aimClock = {}; targetPawn = 0;
+void clearAimMotion() {
+    aimMotion.reset(); aimClock = {}; targetPawn = 0; targetJoint = 0;
+}
+void pauseAim() {
+    aimActivation.suspend(); clearAimMotion();
 }
 void publishStatus() {
     const auto now = GetTickCount64();
@@ -160,36 +190,54 @@ void publishStatus() {
     std::memcpy(sharedStatus->text,text.data(),length); sharedStatus->text[length] = '\0';
     MemoryBarrier(); InterlockedIncrement(&sharedStatus->sequence);
 }
-void assist(std::uintptr_t client, const cs2::Frame& frame, float width, float height, bool foreground, HWND window, ID3D11DeviceContext* context) {
+void assist(std::uintptr_t client, const cs2::Frame& frame, float width, float height, bool foreground, HWND window, bool active) {
     const auto& a = settings.aim;
-    const bool keyDown = a.key > 0 && a.key < 255 && keys[static_cast<std::size_t>(a.key)];
-    if (!aimActivation.update(a,keyDown,foreground && !menu.state().visible && frame.localAlive)) {
-        aimMotion.reset(); aimClock = {}; targetPawn = 0;
+    if (!active || !frame.localAlive) {
+        clearAimMotion();
         aimStatus = !a.enabled ? "Aim helper disabled." : !foreground ? "Aim paused / focus CS2." : menu.state().visible ? "Aim paused / close the menu." :
             !frame.localAlive ? "Aim paused / spawn first." :
             "Ready / "+cs2::aimKeyName(a.key)+(a.toggle ? " toggles aim." : " held to aim.");
         if (a.enabled && foreground && !menu.state().visible) renderer.aimGuide(settings,nullptr);
         return;
     }
-    auto candidates = cs2::aimCandidates(frame,settings,width,height);
+    auto candidates = cs2::aimTrackingCandidates(frame,settings,width,height);
     cs2::AimTarget target;
     bool found = false;
+    cs2::AimTracking tracking = cs2::AimTracking::None;
     if (candidates.empty()) aimStatus = a.parts ? "No target inside aim radius." : "Enable at least one body part.";
-    else if (a.wallCheck && !sceneDepth.snapshot(context,frame.matrix)) aimStatus = "Scene depth unavailable / aim blocked.";
     else {
-        found = cs2::chooseAimTarget(candidates,a.wallCheck,[](const cs2::AimTarget& candidate) { return sceneDepth.visible(candidate); },target);
-        aimStatus = found ? "Assisting / "+cs2::aimKeyName(a.key) : "Cover blocks selected body parts.";
+        tracking = cs2::chooseTrackingTarget(candidates,a.wallCheck,sceneDepth.available(),[&](cs2::AimTarget& candidate) {
+            cs2::AimTarget exposed;
+            if (!sceneDepth.findTrackable(candidate,exposed) || exposed.score > static_cast<float>(a.fov*a.fov)) return false;
+            candidate = exposed; return true;
+        },target);
+        found = tracking != cs2::AimTracking::None;
+        if (!found) aimStatus = a.wallCheck ? (!sceneDepth.available() ? sceneDepth.status()+" / aim paused." :
+            "No exposed enemy part inside aim radius / aim paused.") : "No valid selected body part inside aim radius.";
+        if (!found && a.wallCheck && sceneDepth.available()) {
+            const auto tick = GetTickCount64();
+            if (!lastAimDepthLogTick || tick-lastAimDepthLogTick >= 2000) {
+                lastAimDepthLogTick = tick; log(sceneDepth.describe(candidates.front()));
+            }
+        }
     }
     renderer.aimGuide(settings,found ? &target : nullptr);
+    if (!found) {
+        clearAimMotion();
+        return;
+    }
     LARGE_INTEGER now{}; QueryPerformanceCounter(&now);
     const double seconds = aimClock.QuadPart && clockFrequency.QuadPart > 0 ?
         static_cast<double>(now.QuadPart-aimClock.QuadPart)/static_cast<double>(clockFrequency.QuadPart) : 1.0/120.0;
     aimClock = now;
-    if (!found) { aimMotion.reset(); targetPawn = 0; return; }
     if (targetPawn != target.pawn || targetJoint != target.joint) aimMotion.reset();
     targetPawn = target.pawn; targetJoint = target.joint;
-    if (!game.assist(client,frame,target,aimMotion,width,height,a.smoothing,seconds,window,aimStatus)) resetAim();
-    else aimStatus = "Mouse input / "+cs2::aimKeyName(a.key);
+    if (!game.assist(client,frame,target,aimMotion,width,height,a.smoothing,seconds,window,aimStatus)) clearAimMotion();
+    else {
+        const char* mode = tracking == cs2::AimTracking::Visible ?
+            (target.preferred ? "Tracking visible selected part" : "Tracking exposed body part") : "Tracking selected part";
+        aimStatus = std::string(mode)+" / "+cs2::aimKeyName(a.key);
+    }
 }
 void render(IDXGISwapChain* chain, UINT flags) {
     if (stopping.load() || (flags&DXGI_PRESENT_TEST)) return;
@@ -201,17 +249,17 @@ void render(IDXGISwapChain* chain, UINT flags) {
     struct Unlock { ~Unlock() { ReleaseSRWLockExclusive(&renderLock); } } unlock;
     struct FinishDepth { ~FinishDepth() { sceneDepth.finish(); } } finishDepth;
     const auto frameTick = GetTickCount64();
-    if (lastFrameTick && frameTick-lastFrameTick > 250) { resetAim(); keys.fill(true); menu.suspend(); }
+    if (lastFrameTick && frameTick-lastFrameTick > 250) { pauseAim(); keys.fill(true); menu.suspend(); }
     lastFrameTick = frameTick;
     if (settingsEvent && WaitForSingleObject(settingsEvent,0) == WAIT_OBJECT_0) {
-        settings = cs2::loadSettings(directory+L"settings.ini"); resetAim();
+        settings = cs2::loadSettings(directory+L"settings.ini"); clearAimMotion();
     }
-    if (reloadEvent && WaitForSingleObject(reloadEvent,0) == WAIT_OBJECT_0) { reload(); resetAim(); }
-    if (menuEvent && WaitForSingleObject(menuEvent,0) == WAIT_OBJECT_0) { menu.open(); resetAim(); }
+    if (reloadEvent && WaitForSingleObject(reloadEvent,0) == WAIT_OBJECT_0) { reload(); clearAimMotion(); }
+    if (menuEvent && WaitForSingleObject(menuEvent,0) == WAIT_OBJECT_0) { menu.open(); pauseAim(); }
     // Backbuffer drawing cannot leak over another application; only hotkeys need foreground focus.
     const bool foreground = GetAncestor(GetForegroundWindow(),GA_ROOT) == GetAncestor(desc.OutputWindow,GA_ROOT);
     if (foreground) input();
-    else { keys.fill(true); edges.fill(false); menu.suspend(); resetAim(); }
+    else { keys.fill(true); edges.fill(false); menu.suspend(); pauseAim(); }
     if (stopping.load() || !renderer.initialize(chain)) return;
     ID3D11Texture2D* backBuffer{};
     if (FAILED(chain->GetBuffer(0,__uuidof(ID3D11Texture2D),reinterpret_cast<void**>(&backBuffer)))) return;
@@ -225,6 +273,10 @@ void render(IDXGISwapChain* chain, UINT flags) {
     }
     menuPointer = menuInput.snapshot(static_cast<float>(buffer.Width),static_cast<float>(buffer.Height));
     menuResult(menu.pointer(settings,cs2::MenuLayout::fit(static_cast<float>(buffer.Width),static_cast<float>(buffer.Height)),menuPointer));
+    // Poll activation even without usable game data, so the key can always turn a latch off.
+    const auto& aim = settings.aim;
+    const bool aimDown = aim.key > 0 && aim.key < 255 && keys[static_cast<std::size_t>(aim.key)];
+    const bool aimActive = aimActivation.update(aim,aimDown,foreground && !menu.state().visible);
     if (!menu.state().visible || stopping.load()) menuInput.capture(false);
     if (stopping.load()) return;
     ID3D11Device* device{};
@@ -239,11 +291,23 @@ void render(IDXGISwapChain* chain, UINT flags) {
         cs2::Frame frame;
         const auto client = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(L"client.dll"));
         if (client && game.capture(client,frame,status) && game.refreshCamera(client,frame)) {
+            if ((settings.enabled && (settings.spottingColors || settings.glow)) ||
+                (settings.aim.enabled && settings.aim.wallCheck)) {
+                sceneDepth.snapshot(context,frame.matrix);
+                const auto depthTick = GetTickCount64();
+                if (sceneDepth.status() != lastDepthStatus && (!lastDepthLogTick || depthTick-lastDepthLogTick >= 1000)) {
+                    lastDepthLogTick = depthTick; lastDepthStatus = sceneDepth.status(); log(lastDepthStatus);
+                }
+            }
+            if (settings.enabled && (settings.spottingColors || settings.glow))
+                sceneDepth.classify(frame,settings);
             renderer.frame(frame,settings);
-            assist(client,frame,static_cast<float>(buffer.Width),static_cast<float>(buffer.Height),foreground,desc.OutputWindow,context);
-        } else { resetAim(); aimStatus = "Game data unavailable / aim paused."; }
-    } else if (configured) { status = "ESP paused / F6 resumes."; resetAim(); aimStatus = "Aim helper disabled."; }
-    else { resetAim(); aimStatus = "Offsets unavailable / aim paused."; }
+            assist(client,frame,static_cast<float>(buffer.Width),static_cast<float>(buffer.Height),foreground,desc.OutputWindow,aimActive);
+        } else { clearAimMotion(); aimStatus = "Game data unavailable / aim paused."; }
+    } else if (configured) { status = "ESP paused / F6 resumes."; clearAimMotion(); aimStatus = "Aim helper disabled."; }
+    else { clearAimMotion(); aimStatus = "Offsets unavailable / aim paused."; }
+    if (settings.aim.enabled && settings.aim.toggle)
+        aimStatus = std::string(aimActivation.latched() ? "Toggle ON / " : "Toggle OFF / ")+aimStatus;
     publishStatus();
     if (menu.state().visible) renderer.menu(settings,menu.state(),status,aimStatus,menuPointer);
     else renderer.text(12,10,"Matictf / Insert menu / End unload",{0.8f,0.8f,0.8f,1});
@@ -261,6 +325,67 @@ struct Callback {
     // distinguish the remaining epilogue from a thread that has fully returned.
     ~Callback() { callbacks.fetch_sub(1); }
 };
+template<bool Deferred> DrawHooks& drawHooks() { return Deferred ? deferredDraw : immediateDraw; }
+template<bool Deferred> void STDMETHODCALLTYPE onDrawIndexed(ID3D11DeviceContext* context, UINT count, UINT start, INT base) {
+    Callback active;
+    if (count && !stopping.load() && !insidePresent) sceneDepth.draw(context);
+    drawHooks<Deferred>().indexed(context,count,start,base);
+}
+template<bool Deferred> void STDMETHODCALLTYPE onDraw(ID3D11DeviceContext* context, UINT count, UINT start) {
+    Callback active;
+    if (count && !stopping.load() && !insidePresent) sceneDepth.draw(context);
+    drawHooks<Deferred>().plain(context,count,start);
+}
+template<bool Deferred> void STDMETHODCALLTYPE onDrawIndexedInstances(ID3D11DeviceContext* context, UINT indices, UINT instances,
+    UINT start, INT base, UINT first) {
+    Callback active;
+    if (indices && instances && !stopping.load() && !insidePresent) sceneDepth.draw(context);
+    drawHooks<Deferred>().indexedInstances(context,indices,instances,start,base,first);
+}
+template<bool Deferred> void STDMETHODCALLTYPE onDrawInstances(ID3D11DeviceContext* context, UINT vertices, UINT instances,
+    UINT start, UINT first) {
+    Callback active;
+    if (vertices && instances && !stopping.load() && !insidePresent) sceneDepth.draw(context);
+    drawHooks<Deferred>().instances(context,vertices,instances,start,first);
+}
+template<bool Deferred> void STDMETHODCALLTYPE onDrawAuto(ID3D11DeviceContext* context) {
+    Callback active;
+    if (!stopping.load() && !insidePresent) sceneDepth.draw(context);
+    drawHooks<Deferred>().automatic(context);
+}
+template<bool Deferred, bool Indexed> void STDMETHODCALLTYPE onDrawIndirect(ID3D11DeviceContext* context, ID3D11Buffer* arguments, UINT offset) {
+    Callback active;
+    if (arguments && !stopping.load() && !insidePresent) sceneDepth.draw(context);
+    const auto original = Indexed ? drawHooks<Deferred>().indexedIndirect : drawHooks<Deferred>().indirect;
+    original(context,arguments,offset);
+}
+template<bool Deferred> void STDMETHODCALLTYPE onViewports(ID3D11DeviceContext* context, UINT count, const D3D11_VIEWPORT* values) {
+    Callback active;
+    if (!stopping.load() && !insidePresent) sceneDepth.viewport(context,count,values);
+    drawHooks<Deferred>().viewports(context,count,values);
+}
+template<bool Deferred> void STDMETHODCALLTYPE onDepthState(ID3D11DeviceContext* context, ID3D11DepthStencilState* state, UINT reference) {
+    Callback active;
+    if (!stopping.load() && !insidePresent) sceneDepth.depthState(context,state);
+    drawHooks<Deferred>().depthState(context,state,reference);
+}
+template<bool Deferred> bool installDrawHooks() {
+    auto& hooks = drawHooks<Deferred>();
+    const std::array<void*,9> callbacks{{reinterpret_cast<void*>(&onDrawIndexed<Deferred>),reinterpret_cast<void*>(&onDraw<Deferred>),
+        reinterpret_cast<void*>(&onDrawIndexedInstances<Deferred>),reinterpret_cast<void*>(&onDrawInstances<Deferred>),
+        reinterpret_cast<void*>(&onDrawAuto<Deferred>),reinterpret_cast<void*>(&onDrawIndirect<Deferred,true>),
+        reinterpret_cast<void*>(&onDrawIndirect<Deferred,false>),reinterpret_cast<void*>(&onViewports<Deferred>),
+        reinterpret_cast<void*>(&onDepthState<Deferred>)}};
+    const std::array<void**,9> originals{{reinterpret_cast<void**>(&hooks.indexed),reinterpret_cast<void**>(&hooks.plain),
+        reinterpret_cast<void**>(&hooks.indexedInstances),reinterpret_cast<void**>(&hooks.instances),
+        reinterpret_cast<void**>(&hooks.automatic),reinterpret_cast<void**>(&hooks.indexedIndirect),reinterpret_cast<void**>(&hooks.indirect),
+        reinterpret_cast<void**>(&hooks.viewports),reinterpret_cast<void**>(&hooks.depthState)}};
+    for (std::size_t i = 0; i < callbacks.size(); ++i) {
+        if (Deferred && (!hooks.addresses[i] || hooks.addresses[i] == immediateDraw.addresses[i])) continue;
+        if (!hooks.addresses[i] || MH_CreateHook(hooks.addresses[i],callbacks[i],originals[i]) != MH_OK) return false;
+    }
+    return true;
+}
 bool hasColourTarget(UINT count, ID3D11RenderTargetView* const* targets) {
     if (!targets || count > D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT) return false;
     for (UINT i = 0; i < count; ++i) if (targets[i]) return true;
@@ -268,25 +393,63 @@ bool hasColourTarget(UINT count, ID3D11RenderTargetView* const* targets) {
 }
 void STDMETHODCALLTYPE onSetTargets(ID3D11DeviceContext* context, UINT count, ID3D11RenderTargetView* const* targets, ID3D11DepthStencilView* depth) {
     Callback active;
-    if (!stopping.load() && !insidePresent && hasColourTarget(count,targets)) sceneDepth.observe(context,depth);
+    if (!stopping.load() && !insidePresent) sceneDepth.observe(context,depth,hasColourTarget(count,targets));
     originalSetTargets(context,count,targets,depth);
 }
 void STDMETHODCALLTYPE onSetTargetsAndUavs(ID3D11DeviceContext* context, UINT count, ID3D11RenderTargetView* const* targets,
     ID3D11DepthStencilView* depth, UINT start, UINT uavCount, ID3D11UnorderedAccessView* const* uavs, const UINT* initial) {
     Callback active;
-    if (!stopping.load() && !insidePresent && hasColourTarget(count,targets)) sceneDepth.observe(context,depth);
+    if (!stopping.load() && !insidePresent) sceneDepth.observe(context,depth,hasColourTarget(count,targets));
     originalSetTargetsAndUavs(context,count,targets,depth,start,uavCount,uavs,initial);
 }
 void STDMETHODCALLTYPE onDeferredTargets(ID3D11DeviceContext* context, UINT count, ID3D11RenderTargetView* const* targets, ID3D11DepthStencilView* depth) {
     Callback active;
-    if (!stopping.load() && !insidePresent && hasColourTarget(count,targets)) sceneDepth.observe(context,depth);
+    if (!stopping.load() && !insidePresent) sceneDepth.observe(context,depth,hasColourTarget(count,targets));
     originalDeferredTargets(context,count,targets,depth);
 }
 void STDMETHODCALLTYPE onDeferredTargetsAndUavs(ID3D11DeviceContext* context, UINT count, ID3D11RenderTargetView* const* targets,
     ID3D11DepthStencilView* depth, UINT start, UINT uavCount, ID3D11UnorderedAccessView* const* uavs, const UINT* initial) {
     Callback active;
-    if (!stopping.load() && !insidePresent && hasColourTarget(count,targets)) sceneDepth.observe(context,depth);
+    if (!stopping.load() && !insidePresent) sceneDepth.observe(context,depth,hasColourTarget(count,targets));
     originalDeferredTargetsAndUavs(context,count,targets,depth,start,uavCount,uavs,initial);
+}
+void STDMETHODCALLTYPE onClearDepth(ID3D11DeviceContext* context, ID3D11DepthStencilView* view, UINT flags, FLOAT depth, UINT8 stencil) {
+    Callback active;
+    if (!stopping.load() && !insidePresent) sceneDepth.cleared(view,flags,depth,context);
+    originalClearDepth(context,view,flags,depth,stencil);
+}
+void STDMETHODCALLTYPE onDeferredClearDepth(ID3D11DeviceContext* context, ID3D11DepthStencilView* view, UINT flags, FLOAT depth, UINT8 stencil) {
+    Callback active;
+    if (!stopping.load() && !insidePresent) sceneDepth.cleared(view,flags,depth,context);
+    originalDeferredClearDepth(context,view,flags,depth,stencil);
+}
+void recordClearView(ID3D11DeviceContext* context, ID3D11View* view, const FLOAT* color, const D3D11_RECT* rectangles, UINT count) {
+    if (!view || !color) return;
+    ID3D11DepthStencilView* depth{};
+    if (FAILED(view->QueryInterface(__uuidof(ID3D11DepthStencilView),reinterpret_cast<void**>(&depth)))) return;
+    bool full = !rectangles || !count;
+    if (!full && count == 1) {
+        ID3D11Resource* resource{}; depth->GetResource(&resource);
+        ID3D11Texture2D* texture{};
+        if (resource && SUCCEEDED(resource->QueryInterface(__uuidof(ID3D11Texture2D),reinterpret_cast<void**>(&texture)))) {
+            D3D11_TEXTURE2D_DESC desc{}; texture->GetDesc(&desc);
+            full = rectangles[0].left <= 0 && rectangles[0].top <= 0 &&
+                rectangles[0].right >= static_cast<LONG>(desc.Width) && rectangles[0].bottom >= static_cast<LONG>(desc.Height);
+        }
+        cs2::release(texture); cs2::release(resource);
+    }
+    if (full) sceneDepth.cleared(depth,D3D11_CLEAR_DEPTH,color[0],context);
+    cs2::release(depth);
+}
+void STDMETHODCALLTYPE onClearView(ID3D11DeviceContext1* context, ID3D11View* view, const FLOAT* color, const D3D11_RECT* rectangles, UINT count) {
+    Callback active;
+    if (!stopping.load() && !insidePresent) recordClearView(context,view,color,rectangles,count);
+    originalClearView(context,view,color,rectangles,count);
+}
+void STDMETHODCALLTYPE onDeferredClearView(ID3D11DeviceContext1* context, ID3D11View* view, const FLOAT* color, const D3D11_RECT* rectangles, UINT count) {
+    Callback active;
+    if (!stopping.load() && !insidePresent) recordClearView(context,view,color,rectangles,count);
+    originalDeferredClearView(context,view,color,rectangles,count);
 }
 HRESULT STDMETHODCALLTYPE onPresent(IDXGISwapChain* chain, UINT interval, UINT flags) {
     Callback active;
@@ -333,11 +496,26 @@ bool targets() {
         D3D11_SDK_VERSION,&desc,&chain,&device,nullptr,&context);
     if (SUCCEEDED(hr)) {
         auto** contextTable = *reinterpret_cast<void***>(context);
+        constexpr std::array<unsigned,9> drawIndices{12,13,20,21,38,39,40,44,36};
+        for (std::size_t i = 0; i < drawIndices.size(); ++i) immediateDraw.addresses[i] = contextTable[drawIndices[i]];
         setTargetsAddress = contextTable[33]; setTargetsAndUavsAddress = contextTable[34];
+        clearDepthAddress = contextTable[53];
+        ID3D11DeviceContext1* modernContext{};
+        if (SUCCEEDED(context->QueryInterface(__uuidof(ID3D11DeviceContext1),reinterpret_cast<void**>(&modernContext)))) {
+            clearViewAddress = (*reinterpret_cast<void***>(modernContext))[132];
+            modernContext->Release();
+        }
         ID3D11DeviceContext* deferred{};
         if (SUCCEEDED(device->CreateDeferredContext(0,&deferred))) {
             auto** deferredTable = *reinterpret_cast<void***>(deferred);
+            for (std::size_t i = 0; i < drawIndices.size(); ++i) deferredDraw.addresses[i] = deferredTable[drawIndices[i]];
             deferredTargetsAddress = deferredTable[33]; deferredTargetsAndUavsAddress = deferredTable[34];
+            deferredClearDepthAddress = deferredTable[53];
+            ID3D11DeviceContext1* modernDeferred{};
+            if (SUCCEEDED(deferred->QueryInterface(__uuidof(ID3D11DeviceContext1),reinterpret_cast<void**>(&modernDeferred)))) {
+                deferredClearViewAddress = (*reinterpret_cast<void***>(modernDeferred))[132];
+                modernDeferred->Release();
+            }
             deferred->Release();
         }
         auto** table = *reinterpret_cast<void***>(chain);
@@ -350,7 +528,7 @@ bool targets() {
     }
     cs2::release(context); cs2::release(device); cs2::release(chain);
     DestroyWindow(window); UnregisterClassW(className,self);
-    return SUCCEEDED(hr) && presentAddress && setTargetsAddress && setTargetsAndUavsAddress;
+    return SUCCEEDED(hr) && presentAddress && setTargetsAddress && setTargetsAndUavsAddress && clearDepthAddress;
 }
 DWORD WINAPI worker(void*) {
     std::array<wchar_t,32768> modulePath{};
@@ -386,12 +564,19 @@ DWORD WINAPI worker(void*) {
                         second = MH_CreateHook(present1Address,reinterpret_cast<void*>(&onPresent1),reinterpret_cast<void**>(&originalPresent1)) == MH_OK;
                     bool depth = second &&
                         MH_CreateHook(setTargetsAddress,reinterpret_cast<void*>(&onSetTargets),reinterpret_cast<void**>(&originalSetTargets)) == MH_OK &&
-                        MH_CreateHook(setTargetsAndUavsAddress,reinterpret_cast<void*>(&onSetTargetsAndUavs),reinterpret_cast<void**>(&originalSetTargetsAndUavs)) == MH_OK;
+                        MH_CreateHook(setTargetsAndUavsAddress,reinterpret_cast<void*>(&onSetTargetsAndUavs),reinterpret_cast<void**>(&originalSetTargetsAndUavs)) == MH_OK &&
+                        MH_CreateHook(clearDepthAddress,reinterpret_cast<void*>(&onClearDepth),reinterpret_cast<void**>(&originalClearDepth)) == MH_OK;
                     if (depth && deferredTargetsAddress && deferredTargetsAddress != setTargetsAddress)
                         depth = MH_CreateHook(deferredTargetsAddress,reinterpret_cast<void*>(&onDeferredTargets),reinterpret_cast<void**>(&originalDeferredTargets)) == MH_OK;
                     if (depth && deferredTargetsAndUavsAddress && deferredTargetsAndUavsAddress != setTargetsAndUavsAddress)
                         depth = MH_CreateHook(deferredTargetsAndUavsAddress,reinterpret_cast<void*>(&onDeferredTargetsAndUavs),reinterpret_cast<void**>(&originalDeferredTargetsAndUavs)) == MH_OK;
-                    hooked = depth && MH_EnableHook(MH_ALL_HOOKS) == MH_OK;
+                    if (depth && deferredClearDepthAddress && deferredClearDepthAddress != clearDepthAddress)
+                        depth = MH_CreateHook(deferredClearDepthAddress,reinterpret_cast<void*>(&onDeferredClearDepth),reinterpret_cast<void**>(&originalDeferredClearDepth)) == MH_OK;
+                    if (depth && clearViewAddress)
+                        depth = MH_CreateHook(clearViewAddress,reinterpret_cast<void*>(&onClearView),reinterpret_cast<void**>(&originalClearView)) == MH_OK;
+                    if (depth && deferredClearViewAddress && deferredClearViewAddress != clearViewAddress)
+                        depth = MH_CreateHook(deferredClearViewAddress,reinterpret_cast<void*>(&onDeferredClearView),reinterpret_cast<void**>(&originalDeferredClearView)) == MH_OK;
+                    hooked = depth && installDrawHooks<false>() && installDrawHooks<true>() && MH_EnableHook(MH_ALL_HOOKS) == MH_OK;
                 }
             }
         } catch (const std::exception& ex) { log(ex.what()); }
@@ -423,7 +608,7 @@ DWORD WINAPI worker(void*) {
         return 1;
     }
     AcquireSRWLockExclusive(&renderLock);
-    resetAim(); sceneDepth.reset();
+    aimActivation.reset(); clearAimMotion(); sceneDepth.reset();
     renderer.reset();
     ReleaseSRWLockExclusive(&renderLock);
     if (initialized) { MH_RemoveHook(MH_ALL_HOOKS); MH_Uninitialize(); }

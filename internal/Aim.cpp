@@ -34,7 +34,8 @@ std::string aimKeyName(int key) {
     const LONG bits = static_cast<LONG>((scan&0xFFU)<<16 | ((scan&0xFF00U) ? 1U<<24 : 0U));
     return GetKeyNameTextA(bits,name,static_cast<int>(sizeof(name))) > 0 ? name : "Unbound";
 }
-std::vector<AimTarget> aimCandidates(const Frame& frame, const Settings& settings, float width, float height) {
+namespace {
+std::vector<AimTarget> collectAimCandidates(const Frame& frame, const Settings& settings, float width, float height, bool fallback) {
     std::vector<AimTarget> result;
     const auto& aim = settings.aim;
     if (!aim.enabled || !frame.localAlive || (frame.team != 2 && frame.team != 3) ||
@@ -48,27 +49,67 @@ std::vector<AimTarget> aimCandidates(const Frame& frame, const Settings& setting
         if (!player.pawn || !player.hasPose || player.health <= 0 || (player.team != 2 && player.team != 3) ||
             (aim.teamCheck && player.team == frame.team) || !std::isfinite(player.metres) || player.metres < 0 ||
             (settings.maxDistance > 0 && player.metres > settings.maxDistance)) continue;
-        for (std::size_t joint = 0; joint < JointCount; ++joint) {
-            if (!(aim.parts&(1U<<groups[joint]))) continue;
+        const auto append = [&](Vec3 world, std::size_t joint, bool preferred) {
             Point point;
-            if (!project(player.pose[joint],frame.matrix,width,height,point) ||
-                point.x < 0 || point.y < 0 || point.x >= width || point.y >= height) continue;
+            if (!project(world,frame.matrix,width,height,point) ||
+                point.x < 0 || point.y < 0 || point.x >= width || point.y >= height) return;
             const float dx = point.x-width*0.5f, dy = point.y-height*0.5f;
             const float score = dx*dx+dy*dy;
             if (std::isfinite(score) && score <= radius*radius)
-                result.push_back({point,player.pose[joint],player.pawn,joint,score});
+                result.push_back({point,world,player.pawn,joint,score,preferred});
+        };
+        for (std::size_t joint = 0; joint < JointCount; ++joint) {
+            const bool preferred = (aim.parts&(1U<<groups[joint])) != 0;
+            if (preferred || fallback) append(player.pose[joint],joint,preferred);
+        }
+        if (fallback) for (const auto& link : Links) {
+            const auto a = static_cast<std::size_t>(link[0]), b = static_cast<std::size_t>(link[1]);
+            const float length = distance(player.pose[a],player.pose[b]);
+            if (!std::isfinite(length) || length < 0.3f || length > 55) continue;
+            // Overlapping samples also cover an exposed forearm/shin between hidden joints.
+            const auto steps = static_cast<unsigned>(std::clamp(std::ceil(length/4.0f),2.0f,16.0f));
+            const bool preferred = groups[a] == groups[b] && (aim.parts&(1U<<groups[a])) != 0;
+            for (unsigned i = 1; i < steps; ++i) {
+                const float fraction = static_cast<float>(i)/steps;
+                const auto& from = player.pose[a]; const auto& to = player.pose[b];
+                append({from.x+(to.x-from.x)*fraction,from.y+(to.y-from.y)*fraction,from.z+(to.z-from.z)*fraction},
+                    fraction < 0.5f ? a : b,preferred);
+            }
         }
     }
-    std::stable_sort(result.begin(),result.end(),[](const AimTarget& a, const AimTarget& b) { return a.score < b.score; });
+    std::stable_sort(result.begin(),result.end(),[](const AimTarget& a, const AimTarget& b) {
+        return a.preferred != b.preferred ? a.preferred : a.score < b.score;
+    });
     return result;
 }
+}
+std::vector<AimTarget> aimCandidates(const Frame& frame, const Settings& settings, float width, float height) {
+    return collectAimCandidates(frame,settings,width,height,false);
+}
+std::vector<AimTarget> aimTrackingCandidates(const Frame& frame, const Settings& settings, float width, float height) {
+    return collectAimCandidates(frame,settings,width,height,settings.aim.wallCheck);
+}
 bool chooseAimTarget(const std::vector<AimTarget>& candidates, bool wallCheck,
-    const std::function<bool(const AimTarget&)>& visible, AimTarget& result) {
+    const std::function<bool(AimTarget&)>& visible, AimTarget& result) {
     result = {};
-    for (const auto& target : candidates) {
-        if (!wallCheck || (visible && visible(target))) { result = target; return true; }
+    bool found = false;
+    for (auto target : candidates) {
+        if (found && result.preferred && !target.preferred) continue;
+        if (wallCheck && (!visible || !visible(target))) continue;
+        if (!std::isfinite(target.score) || target.score < 0) continue;
+        // An exposed point can differ from the joint centre; rank the actual aim point.
+        if (!found || (target.preferred && !result.preferred) ||
+            (target.preferred == result.preferred && target.score < result.score)) { result = target; found = true; }
     }
-    return false;
+    return found;
+}
+AimTracking chooseTrackingTarget(const std::vector<AimTarget>& candidates, bool wallCheck, bool depthAvailable,
+    const std::function<bool(AimTarget&)>& visible, AimTarget& result) {
+    result = {};
+    // Visibility must be confirmed this frame; never retain a covered or stale target.
+    if (wallCheck && (!depthAvailable || !visible)) return AimTracking::None;
+    if (!chooseAimTarget(candidates,wallCheck,visible,result)) return AimTracking::None;
+    return wallCheck ? AimTracking::Visible : AimTracking::Direct;
 }
 bool cameraOrigin(const std::array<float,16>& matrix, Vec3& result) {
     double a[3][4]{};
@@ -96,16 +137,22 @@ bool cameraOrigin(const std::array<float,16>& matrix, Vec3& result) {
 void AimActivation::reset() {
     previous_ = true; latched_ = false; armed_ = false; key_ = 0;
 }
+void AimActivation::suspend() {
+    // Ignore keys pressed during a pause without changing the user's toggle choice.
+    previous_ = true; armed_ = false;
+}
 bool AimActivation::update(const AimSettings& settings, bool down, bool permitted) {
-    if (!settings.enabled || !permitted || !aimKeyAllowed(settings.key)) { reset(); return false; }
+    if (!settings.enabled) { reset(); return false; }
+    if (!aimKeyAllowed(settings.key)) { suspend(); return false; }
     if (key_ != settings.key || toggle_ != settings.toggle) {
         reset(); key_ = settings.key; toggle_ = settings.toggle;
     }
-    // A release after opening the menu, changing modes or regaining focus is required.
+    if (!permitted) { suspend(); return false; }
+    // A held key after a pause cannot create an edge; an existing toggle resumes.
     if (!armed_) {
         previous_ = down;
         if (!down) armed_ = true;
-        return false;
+        return settings.toggle && latched_;
     }
     if (settings.toggle && down && !previous_) latched_ = !latched_;
     previous_ = down;

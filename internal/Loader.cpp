@@ -6,7 +6,24 @@
 namespace {
 using namespace cs2::loader;
 bool quiet{};
+std::wstring directory;
+void log(const std::wstring& text) {
+    if (directory.empty()) return;
+    FILE* file = _wfopen((directory+L"internal.log").c_str(),L"ab");
+    if (!file) return;
+    SYSTEMTIME time{}; GetLocalTime(&time);
+    std::fprintf(file,"%04u-%02u-%02u %02u:%02u:%02u [loader %lu] ",time.wYear,time.wMonth,time.wDay,
+        time.wHour,time.wMinute,time.wSecond,static_cast<unsigned long>(GetCurrentProcessId()));
+    const int size = WideCharToMultiByte(CP_UTF8,0,text.data(),static_cast<int>(text.size()),nullptr,0,nullptr,nullptr);
+    if (size > 0) {
+        std::string utf8(static_cast<std::size_t>(size),'\0');
+        WideCharToMultiByte(CP_UTF8,0,text.data(),static_cast<int>(text.size()),utf8.data(),size,nullptr,nullptr);
+        std::fwrite(utf8.data(),1,utf8.size(),file);
+    }
+    std::fputc('\n',file); std::fclose(file);
+}
 void message(const std::wstring& text, bool error = false) {
+    log(text);
     if (quiet) { std::fwprintf(error ? stderr : stdout,L"%ls\n",text.c_str()); return; }
     if (!error) return;
     MessageBoxW(nullptr,text.c_str(),L"Matictf",MB_OK|MB_ICONERROR);
@@ -31,6 +48,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR arguments,int) {
     const auto length = GetModuleFileNameW(nullptr,path.data(),static_cast<DWORD>(path.size()));
     std::wstring root(path.data(),length);
     root.resize(root.find_last_of(L"\\/")+1);
+    directory = root;
     Handle singleton(CreateMutexW(nullptr,FALSE,L"Local\\CS2Internal.Olivia.Loader"));
     if (!singleton || GetLastError() == ERROR_ALREADY_EXISTS) { message(L"The Matictf launcher is already running.",true); return 1; }
     const std::wstring dll = root+L"CS2Internal.dll";
@@ -64,8 +82,27 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR arguments,int) {
     Handle failed(CreateEventW(nullptr,TRUE,FALSE,eventName(L"Failed",pid).c_str()));
     if (!ready || !failed) { message(L"The startup handshake could not be created.",true); return 1; }
     ResetEvent(ready.value); ResetEvent(failed.value);
+    std::wstring commandLine;
+    Handle details(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid));
+    const bool knownLaunch = details && processCommandLine(details.value,commandLine);
+    log(L"Loading "+dll+L" into PID "+std::to_wstring(pid)+L".\nCS2 command line: "+
+        (knownLaunch ? commandLine : L"unavailable"));
     std::wstring error;
-    if (!load(pid,dll,error)) { message(error,true); return 1; }
+    if (!load(pid,dll,error)) {
+        if (knownLaunch && hasLaunchOption(commandLine,L"-insecure")) {
+            error += L"\n\nCS2 was started with -insecure, which prevents joining VAC-secured servers. "
+                L"For normal secured play, remove -insecure from Steam > CS2 > Properties > Launch Options "
+                L"and restart CS2 through Steam without loading this DLL.";
+        } else if (!knownLaunch || !hasLaunchOption(commandLine,L"-allow_third_party_software")) {
+            error += L"\n\nCS2's default Trusted Mode blocks third-party DLLs. For local practice, close CS2 and set "
+                L"Steam > CS2 > Properties > Launch Options to include:\n-allow_third_party_software -dx11\n"
+                L"Restart CS2 through Steam, then open Matictf.exe again.";
+        }
+        error += L"\n\nThis build produces an unsigned DLL. Steam's Trusted Mode FAQ states that unsigned DLL "
+            L"injections cause insecure mode and prevent VAC-secured play. Launch options do not resolve that restriction.";
+        error += L"\n\nLoad diagnostics were saved to internal.log next to Matictf.exe.";
+        message(error,true); return 1;
+    }
     HANDLE events[] = {ready.value,failed.value};
     const DWORD status = WaitForMultipleObjects(2,events,FALSE,20000);
     if (status == WAIT_OBJECT_0) {

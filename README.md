@@ -12,8 +12,9 @@ A Windows x64 client with an internal Direct3D 11 menu and a separate external o
 - Health bars.
 - Distance labels.
 - Show teammates.
-- Body glow: a translucent silhouette following the player's animated joints.
-- Spotting colors: green for spotted by the local player, orange for unspotted, grey when unavailable, and cyan for teammates. Network spotting can lag behind cover.
+- Internal body glow: a saturated, shaded body surface with glossy highlights, a bright rim and soft tinted bloom; visible enemies glow green and occluded enemies red, independent of the ESP visibility-color switch. Its outline comes from joined pose volumes and approximates the character rather than replacing the original model material.
+- Internal visibility colors: green when any sampled body part is exposed on screen, red behind opaque cover, grey when scene depth or pose data is unavailable, and cyan for teammates. ESP remains drawn regardless of the Aim Helper Wall check; the helper uses the shared current-frame scene depth only for target selection. ESP and aim remain independent of aim activation and body-part selection.
+- The separate external overlay retains network spotting colors; it does not capture rendered scene depth.
 - Maximum display distance: 0–1,000 metres; 0 means unlimited.
 
 ## Aim Helper
@@ -21,8 +22,10 @@ A Windows x64 client with an internal Direct3D 11 menu and a separate external o
 - Aim helper enable/disable; disabled by default.
 - Configurable keyboard or mouse activation key.
 - Hold or Toggle activation mode.
-- Independent target selection for head, neck, chest, pelvis, arms, and legs.
-- Wall check against rendered scene depth; unavailable depth pauses assistance. Smoke and bullet penetration are not modeled.
+- Choose preferred parts independently: head, neck, chest, pelvis, arms, and legs. With Wall check enabled, covered preferences fall back to another confirmed exposed part of that enemy. No selected preferences means no aiming. With Wall check disabled, only selected parts are used.
+- Wall check: track partially exposed enemies by testing for geometry in front of each candidate body point, including small edges and limb samples between joints. Scenery behind an enemy is allowed, including when the character does not write to the scene depth buffer. A wall under the crosshair or elsewhere along the screen movement does not block an exposed target point. Full cover stops movement on the same update. Missing or empty current depth also stops movement. Clear the target, movement remainder and smoothing timer before mouse input. All paths respect aim radius, distance and teammate settings. Rendered visibility is not a ballistic shootability or wall-penetration calculation; smoke is not modeled.
+- Preserve completed depth passes before their textures are unbound or cleared for later weapon/effect work. Scene-sized passes with more depth-writing draws take priority. Viewport offsets, sizes and hardware depth ranges are included in sampling. Blocked aim probes log their scene/target depth and viewport beside the launcher for diagnosis.
+- Toggle activation stays on through cover, missing targets, menu/focus pauses, death, data/input failures and frame stalls, then resumes movement when a body surface is exposed and gameplay is active. The activation key turns it off; explicitly disabling the helper, changing the key/mode or unloading also resets it. The HUD distinguishes Toggle ON/OFF from temporarily paused tracking.
 - Skip teammates, independent of the Visuals teammate switch.
 - Aim radius: 10–600 screen pixels.
 - Smoothing: 1–30; higher values move more slowly.
@@ -83,7 +86,11 @@ Native tests use isolated fixture windows and a disposable child process. The SD
 
 ## Run
 
-Start CS2 with Direct3D 11 and load a map, then open `bin/internal-matictf/Matictf.exe`. Keep `CS2Internal.Loader.exe`, `CS2Internal.dll`, `offsets.ini`, `settings.ini`, and `MinHook-LICENSE.txt` beside the launcher. Vulkan is unsupported. Close older client instances before starting another build.
+The newest ready-to-run build is [dist/Matictf/Matictf.exe](dist/Matictf/Matictf.exe), packaged with public default settings. Locally compiled builds are written to the output folder selected with `-OutputName`.
+
+For local practice, set **Steam > CS2 > Properties > Launch Options** to include `-allow_third_party_software -dx11`, fully close CS2, and restart it through Steam. CS2's default Trusted Mode blocks third-party DLLs. Then open `Matictf.exe` in the build folder. Keep `CS2Internal.Loader.exe`, `CS2Internal.dll`, `offsets.ini`, `settings.ini`, and `MinHook-LICENSE.txt` beside the launcher. Vulkan is unsupported. Close older client instances before starting another build. Loading failures, including those before DLL startup, are recorded in the adjacent `internal.log`.
+
+**VAC-secured play:** The build produces an unsigned DLL. [Steam's Trusted Mode FAQ](https://help.steampowered.com/en/faqs/view/09A0-4879-4353-EF95) states that unsigned DLL injections cause insecure mode and prevent playing on VAC-secured servers. Removing `-insecure` or adding `-allow_third_party_software` does not resolve this restriction. For normal secured play, remove `-insecure` and restart CS2 through Steam without loading this DLL. Secured-server compatibility and detection protection have not been implemented or verified.
 
 For the external overlay, run `bin/CS2External.exe` with its adjacent configuration files and use windowed or borderless CS2.
 

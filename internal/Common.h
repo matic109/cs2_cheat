@@ -29,7 +29,7 @@ inline float distance(Vec3 a, Vec3 b) {
 }
 struct Point { float x{}, y{}; };
 struct Box { float left{}, top{}, right{}, bottom{}; };
-enum class Visibility { Unknown, Unspotted, Spotted };
+enum class Visibility { Unknown, Occluded, Visible };
 struct Player {
     int health{}, maxHealth{};
     std::uint8_t team{};

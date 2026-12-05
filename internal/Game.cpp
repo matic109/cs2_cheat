@@ -185,12 +185,7 @@ bool Game::capture(std::uintptr_t client, Frame& frame, std::string& status) {
             }
             player.hasPose = valid && plausible(player.pose);
         }
-        if (localIndex_ >= 1 && localIndex_ <= 64) {
-            std::uint32_t word{};
-            const auto bit = localIndex_-1;
-            if (read(pawn,offsets_.spotted+offsets_.spottedBy+4*(bit>>5),word))
-                player.visibility = word & (1U << (bit&31)) ? Visibility::Spotted : Visibility::Unspotted;
-        }
+        // Network spotting persists behind cover; only this frame's scene depth establishes visibility.
         player.name = name(controller,pawnHandle);
         next.players.push_back(std::move(player));
     }
@@ -228,7 +223,7 @@ bool Game::assist(std::uintptr_t client, const Frame& frame, const AimTarget& ta
     const double cameraPitch = -std::atan2(frame.matrix[14],std::hypot(frame.matrix[12],frame.matrix[13]))*degrees;
     const double cameraYaw = std::atan2(frame.matrix[13],frame.matrix[12])*degrees;
     if (std::abs(cameraPitch-current[0]) > 3 || std::abs(std::remainder(cameraYaw-current[1],360.0)) > 3) {
-        return fail("View data changed / release the aim key.");
+        return fail("View data changed / aim paused.");
     }
     const auto movement = motion.step(projected,width,height,smoothing,seconds);
     // Recheck focus after target selection and GPU synchronization, immediately before input.

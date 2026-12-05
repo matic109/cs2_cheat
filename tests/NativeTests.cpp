@@ -7,6 +7,7 @@
 #include "../internal/MenuInput.h"
 #include "MinHook.h"
 #include <dxgi1_2.h>
+#include <d3d11_1.h>
 #include <stdexcept>
 
 namespace {
@@ -117,14 +118,14 @@ void memory() {
         check(game.capture(fixture.client,frame,status),"Native fixture capture failed.");
         check(frame.players.size() == 1 && frame.players[0].health == 77 && frame.players[0].hasPose,
             "Native player fields or bones failed.");
-        check(frame.players[0].visibility == cs2::Visibility::Spotted,"Native local spotting mask failed.");
+        check(frame.players[0].visibility == cs2::Visibility::Unknown,"Network spotting was mistaken for scene visibility.");
         check(frame.localAlive && frame.players[0].pawn == fixture.enemyPawn,"Aim capture lost local life or target identity.");
         put(fixture.localPawn,fixture.offsets.health,0);
         check(game.capture(fixture.client,frame,status) && !frame.localAlive,"Dead local player could still aim.");
         put(fixture.localPawn,fixture.offsets.health,100);
         put(fixture.enemyPawn,fixture.offsets.spotted+fixture.offsets.spottedBy+4*((local-1)>>5),0U);
-        check(game.capture(fixture.client,frame,status) && frame.players[0].visibility == cs2::Visibility::Unspotted,
-            "Native spotting clear was stale.");
+        check(game.capture(fixture.client,frame,status) && frame.players[0].visibility == cs2::Visibility::Unknown,
+            "Visibility was inferred without a scene depth snapshot.");
         cs2::Box standing, crouched, shifted;
         check(cs2::playerBox(frame.players[0],frame.matrix,960,600,standing),"Native box projection failed.");
         fixture.pose(true);
@@ -181,6 +182,47 @@ void aiming() {
     check(!cs2::chooseAimTarget(targets,true,[](const cs2::AimTarget&) { return false; },selected),"Aim passed a blocked wall check.");
     check(!cs2::chooseAimTarget(targets,true,{},selected),"Unavailable wall data allowed aiming.");
     check(cs2::chooseAimTarget(targets,false,{},selected) && selected.joint == 2,"Disabling wall check did not take effect.");
+    check(cs2::chooseAimTarget(targets,true,[](cs2::AimTarget& t) {
+        t.score = t.joint == 0 ? 25.0f : 1000.0f; return true;
+    },selected) && selected.joint == 0,"Aim ranked covered joint centres instead of resolved exposed points.");
+    auto preferred = targets[0], fallbackPart = targets[1];
+    preferred.score = 100; fallbackPart.score = 1; fallbackPart.preferred = false;
+    check(cs2::chooseAimTarget({fallbackPart,preferred},true,[](cs2::AimTarget&) { return true; },selected) &&
+        selected.preferred && selected.joint == preferred.joint,"A visible fallback part displaced a visible preferred part.");
+    check(cs2::chooseAimTarget({preferred,fallbackPart},true,[](cs2::AimTarget& t) { return !t.preferred; },selected) &&
+        !selected.preferred && selected.joint == fallbackPart.joint,"A covered preferred part prevented using an exposed fallback.");
+    check(cs2::chooseTrackingTarget(targets,true,true,[](cs2::AimTarget& t) { return t.joint == 0; },selected) ==
+        cs2::AimTracking::Visible && selected.joint == 0,"Wall check did not choose the exposed selected part.");
+    check(cs2::chooseTrackingTarget(targets,true,true,[](cs2::AimTarget&) { return false; },selected) ==
+        cs2::AimTracking::None && selected.pawn == 0 && selected.screen.x == 0 && selected.screen.y == 0,
+        "A wall appearing in front of the tracked player retained a target.");
+    unsigned visibilityCalls = 0;
+    const auto unusedVisibility = [&](cs2::AimTarget&) { ++visibilityCalls; return false; };
+    check(cs2::chooseTrackingTarget(targets,true,false,unusedVisibility,selected) == cs2::AimTracking::None &&
+        selected.pawn == 0 && visibilityCalls == 0,"Unavailable depth retained a target or consulted stale depth.");
+    check(cs2::chooseTrackingTarget(targets,false,true,unusedVisibility,selected) == cs2::AimTracking::Direct &&
+        selected.joint == 2 && visibilityCalls == 0,"Disabling wall check still filtered covered targets.");
+    check(cs2::chooseTrackingTarget(targets,true,true,{},selected) == cs2::AimTracking::None && selected.pawn == 0,
+        "Missing visibility callback retained a tracking target.");
+    check(cs2::chooseTrackingTarget(targets,true,true,[](cs2::AimTarget& t) {
+        t.world = {}; t.score = 0; return false;
+    },selected) == cs2::AimTracking::None && selected.pawn == 0 && selected.world.x == 0,
+        "A rejected visibility probe leaked a covered aim point.");
+    check(cs2::chooseTrackingTarget({},true,true,unusedVisibility,selected) == cs2::AimTracking::None && selected.pawn == 0,
+        "Empty candidates retained a previous tracking target.");
+    auto invalidTargets = targets;
+    for (auto& t : invalidTargets) t.score = NAN;
+    check(cs2::chooseTrackingTarget(invalidTargets,true,false,{},selected) == cs2::AimTracking::None,
+        "Invalid target scores became valid tracking targets.");
+    bool openLine = true;
+    const auto changingVisibility = [&](cs2::AimTarget&) { return openLine; };
+    for (const bool open : {true,false,false,true,false}) {
+        openLine = open;
+        const auto state = cs2::chooseTrackingTarget(targets,true,true,changingVisibility,selected);
+        check(open ? state == cs2::AimTracking::Visible && selected.pawn == 1 :
+            state == cs2::AimTracking::None && selected.pawn == 0,
+            "Visibility transitions kept a blocked target or failed to reacquire a clear target.");
+    }
     settings.aim.teamCheck = false;
     targets = cs2::aimCandidates(frame,settings,640,480);
     check(targets.size() == 4 && targets[0].pawn == 2,"Teammate setting was not independent from ESP.");
@@ -214,14 +256,31 @@ void aiming() {
     check(activation.update(activationSettings,false,true),"Toggle release lost its latch.");
     check(!activation.update(activationSettings,true,true),"Second toggle press did not stop aim.");
     activation.update(activationSettings,false,true); activation.update(activationSettings,true,true);
-    check(!activation.update(activationSettings,true,false),"Focus/menu suspension retained active aim.");
-    check(!activation.update(activationSettings,true,true),"Regained focus resumed a held key.");
-    activation.update(activationSettings,false,true);
-    check(activation.update(activationSettings,true,true),"Fresh press after focus regain did not activate.");
+    check(!activation.update(activationSettings,true,false) && activation.latched(),"Focus/menu suspension changed the toggle choice.");
+    check(activation.update(activationSettings,true,true),"Regaining focus did not resume a latched toggle.");
+    check(activation.update(activationSettings,true,true),"A held key after a pause toggled aim off.");
+    check(activation.update(activationSettings,false,true),"Releasing a key after a pause cleared the latch.");
+    check(!activation.update(activationSettings,true,true) && !activation.latched(),"A fresh user press did not turn the resumed toggle off.");
+    activation.update(activationSettings,false,true); activation.update(activationSettings,true,true);
+    for (int i = 0; i < 8; ++i) {
+        check(!activation.update(activationSettings,false,false) && activation.latched(),"A repeated pause cleared the toggle latch.");
+        check(activation.update(activationSettings,false,true),"A toggle failed to resume automatically after a pause.");
+    }
+    activationSettings.fov = 80; activationSettings.smoothing = 12;
+    check(activation.update(activationSettings,false,true),"Unrelated settings cleared the toggle latch.");
+    activation.suspend();
+    check(activation.latched() && activation.update(activationSettings,false,true),"Suspending motion cleared toggle activation.");
     activationSettings.key = VK_XBUTTON1;
     check(!activation.update(activationSettings,true,true),"Rebinding retained an active latch.");
+    activation.update(activationSettings,false,true); activation.update(activationSettings,true,true);
     activationSettings.enabled = false;
-    check(!activation.update(activationSettings,false,true),"Disabled helper remained active.");
+    check(!activation.update(activationSettings,false,true) && !activation.latched(),"Explicitly disabling the helper retained activation.");
+    activationSettings.enabled = true; activationSettings.toggle = false;
+    check(!activation.update(activationSettings,false,true) && activation.update(activationSettings,true,true),"Hold mode did not activate after a release.");
+    check(!activation.update(activationSettings,true,false) && !activation.update(activationSettings,true,true),
+        "Hold mode resumed a key held across focus/menu suspension.");
+    activation.update(activationSettings,false,true);
+    check(activation.update(activationSettings,true,true),"Hold mode failed to rearm after a pause.");
     check(!cs2::aimKeyAllowed(VK_INSERT) && !cs2::aimKeyAllowed(VK_END) && !cs2::aimKeyAllowed(VK_TAB) && !cs2::aimKeyAllowed(VK_F6) &&
         cs2::aimKeyAllowed(VK_RBUTTON) && cs2::aimKeyAllowed('C'),"Aim key validation conflicted with menu controls.");
     check(cs2::aimKeyName(VK_XBUTTON1) == "Mouse 4" && cs2::aimKeyName('C') == "C","Binding labels were incorrect.");
@@ -299,12 +358,23 @@ void depthMath() {
         const auto matrix = depthMatrix(reversed);
         const auto sample = [&](float z) { return (matrix[10]*z+matrix[11])/z; };
         check(cs2::depthAllowsPoint({0,0,20},matrix,sample(19),4.5f),"Visible model surface was blocked by depth checking.");
+        check(cs2::depthAllowsPoint({0,0,20},matrix,sample(60),4.5f),"Scenery behind a visible player incorrectly blocked its line of sight.");
         check(!cs2::depthAllowsPoint({0,0,20},matrix,sample(10),4.5f),"A wall before the target passed depth checking.");
         check(!cs2::depthAllowsPoint({0,0,20},matrix,0,4.5f) && !cs2::depthAllowsPoint({0,0,20},matrix,1,4.5f),
             "An empty depth buffer passed wall checking.");
         check(!cs2::depthAllowsPoint({0,0,-20},matrix,sample(19),4.5f),"Behind-camera depth was accepted.");
     }
     check(!cs2::depthAllowsPoint({0,0,20},{},0.5f,4.5f),"Invalid camera depth was accepted.");
+    for (const bool cameraReversed : {false,true}) for (const bool renderReversed : {false,true}) {
+        std::array<float,16> matched{};
+        const auto rendered = depthMatrix(renderReversed);
+        check(cs2::matchDepthProjection(depthMatrix(cameraReversed),renderReversed,matched),"Depth convention matching failed.");
+        const auto sample = [&](float z) { return (rendered[10]*z+rendered[11])/z; };
+        check(cs2::depthAllowsPoint({0,0,20},matched,sample(19),4.5f),"Different camera/render depth conventions blocked a visible target.");
+        check(!cs2::depthAllowsPoint({0,0,20},matched,sample(10),4.5f),"Depth convention conversion allowed aiming through a wall.");
+    }
+    std::array<float,16> invalid{};
+    check(!cs2::matchDepthProjection({},true,invalid),"Invalid depth projection was converted.");
 }
 void menuControls() {
     cs2::Settings settings;
@@ -649,7 +719,374 @@ void depthReading(Host& host) {
         cs2::release(previousConstants); cs2::release(view); cs2::release(texture);
     }
 }
-void rendering(Host& host) {
+void depthConventions(Host& host) {
+    for (const bool cameraReversed : {false,true}) for (const bool renderReversed : {false,true}) for (const unsigned samples : {1U,2U,4U}) {
+        D3D11_TEXTURE2D_DESC desc{}; desc.Width = 640; desc.Height = 480; desc.MipLevels = desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R32_TYPELESS; desc.SampleDesc.Count = samples; desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+        ID3D11Texture2D* texture{};
+        check(SUCCEEDED(host.device->CreateTexture2D(&desc,nullptr,&texture)),"Mixed-convention depth fixture failed.");
+        D3D11_DEPTH_STENCIL_VIEW_DESC vd{}; vd.Format = DXGI_FORMAT_D32_FLOAT;
+        vd.ViewDimension = samples == 1 ? D3D11_DSV_DIMENSION_TEXTURE2D : D3D11_DSV_DIMENSION_TEXTURE2DMS;
+        ID3D11DepthStencilView* view{};
+        check(SUCCEEDED(host.device->CreateDepthStencilView(texture,&vd,&view)),"Mixed-convention depth view failed.");
+        cs2::SceneDepth depth; depth.expect(host.device,640,480);
+        const auto camera = depthMatrix(cameraReversed), rendered = depthMatrix(renderReversed);
+        const auto sampleAt = [&](float z) { return (rendered[10]*z+rendered[11])/z; };
+        const cs2::AimTarget target{{320,240},{0,0,20},1,0,0};
+        // Binding may precede clearing. Metadata must be read at snapshot, not at bind time.
+        depth.observe(host.context,view);
+        depth.cleared(view,D3D11_CLEAR_DEPTH,renderReversed ? 0.0f : 1.0f);
+        depth.cleared(view,D3D11_CLEAR_STENCIL,0.5f);
+        host.context->ClearDepthStencilView(view,D3D11_CLEAR_DEPTH,sampleAt(19),0);
+        check(depth.snapshot(host.context,camera) && depth.visible(target),"CPU/GPU depth mismatch blocked an exposed selected part.");
+        check(depth.status().find(renderReversed ? "reversed Z" : "normal Z") != std::string::npos,
+            "Depth diagnostics did not identify the actual render convention.");
+        depth.finish();
+        host.context->ClearDepthStencilView(view,D3D11_CLEAR_DEPTH,sampleAt(10),0); depth.observe(host.context,view);
+        check(depth.snapshot(host.context,camera) && !depth.visible(target),"Mixed-convention MSAA checking passed a wall.");
+        depth.finish(); depth.cleared(view,D3D11_CLEAR_DEPTH,0.5f); depth.observe(host.context,view);
+        check(!depth.snapshot(host.context,camera) && !depth.available(),"Unsupported depth clearing silently enabled assistance.");
+        depth.reset(); cs2::release(view); cs2::release(texture);
+    }
+}
+void partialCoverReading(Host& host) {
+    for (const bool reversed : {false,true}) {
+        const auto matrix = depthMatrix(reversed);
+        const auto sampleAt = [&](float z) { return (matrix[10]*z+matrix[11])/z; };
+        std::vector<float> pixels(640*480,sampleAt(20));
+        // Only the right edge of the head is exposed; its centre and entire chest stay covered.
+        for (unsigned y = 228; y < 252; ++y) for (unsigned x = 340; x < 360; ++x) pixels[y*640+x] = sampleAt(38);
+        D3D11_TEXTURE2D_DESC desc{}; desc.Width = 640; desc.Height = 480; desc.MipLevels = desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R32_TYPELESS; desc.SampleDesc.Count = 1; desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+        const D3D11_SUBRESOURCE_DATA data{pixels.data(),640*sizeof(float),0};
+        ID3D11Texture2D* texture{};
+        check(SUCCEEDED(host.device->CreateTexture2D(&desc,&data,&texture)),"Partial-cover depth texture failed.");
+        D3D11_DEPTH_STENCIL_VIEW_DESC vd{}; vd.Format = DXGI_FORMAT_D32_FLOAT; vd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+        ID3D11DepthStencilView* view{};
+        check(SUCCEEDED(host.device->CreateDepthStencilView(texture,&vd,&view)),"Partial-cover depth view failed.");
+        cs2::SceneDepth depth; depth.expect(host.device,640,480); depth.observe(host.context,view);
+
+        auto lowDesc = desc; lowDesc.Width = 320; lowDesc.Height = 240;
+        ID3D11Texture2D* lowTexture{}; ID3D11DepthStencilView* lowView{};
+        check(SUCCEEDED(host.device->CreateTexture2D(&lowDesc,nullptr,&lowTexture)) &&
+            SUCCEEDED(host.device->CreateDepthStencilView(lowTexture,&vd,&lowView)),"Effect-pass depth fixture failed.");
+        host.context->ClearDepthStencilView(lowView,D3D11_CLEAR_DEPTH,sampleAt(20),0);
+        depth.observe(host.context,lowView);
+        check(depth.snapshot(host.context,matrix),"Partial-cover depth snapshot failed.");
+        const cs2::AimTarget head{{320,240},{0,0,40},1,0,0};
+        cs2::AimTarget exposed;
+        check(depth.findVisible(head,exposed) && exposed.joint == 0 && exposed.pawn == 1 && exposed.screen.x >= 340 &&
+            exposed.screen.x < 360 && exposed.screen.y >= 228 && exposed.screen.y < 252 && exposed.world.x > 0,
+            "An exposed selected head edge was rejected or replaced by a covered aim point/effect-pass depth.");
+        cs2::Point projected;
+        check(cs2::project(exposed.world,matrix,640,480,projected) && std::abs(projected.x-exposed.screen.x) < 0.01f &&
+            std::abs(projected.y-exposed.screen.y) < 0.01f,"Resolved aim world and screen points disagree.");
+        cs2::Frame frame; frame.matrix = matrix; frame.team = 2; frame.localAlive = true;
+        cs2::Player player; player.pawn = 1; player.team = 3; player.health = player.maxHealth = 100;
+        player.metres = 10; player.hasPose = true; player.pose.fill({0,-12,40}); player.pose[0] = head.world;
+        frame.players.push_back(player);
+        cs2::Settings settings; settings.aim.enabled = true;
+        const auto resolve = [&](cs2::AimTarget& candidate) {
+            cs2::AimTarget point;
+            if (!depth.findTrackable(candidate,point) || point.score > static_cast<float>(settings.aim.fov*settings.aim.fov)) return false;
+            candidate = point; return true;
+        };
+        cs2::AimTarget selected;
+        check(cs2::chooseAimTarget(cs2::aimCandidates(frame,settings,640,480),true,resolve,selected) &&
+            selected.joint == 0 && selected.screen.x >= 340,"Head-only selection did not aim at the exposed head edge.");
+        check(cs2::chooseTrackingTarget(cs2::aimCandidates(frame,settings,640,480),true,depth.available(),resolve,selected) ==
+            cs2::AimTracking::Visible && selected.joint == 0 && selected.screen.x >= 340,
+            "Tracking preference did not preserve the resolved visible edge.");
+        settings.aim.fov = 10;
+        check(!cs2::chooseAimTarget(cs2::aimCandidates(frame,settings,640,480),true,resolve,selected),
+            "Resolving an exposed edge moved assistance outside its configured aim radius.");
+        settings.aim.fov = 120; settings.aim.parts = 4;
+        check(!cs2::chooseAimTarget(cs2::aimCandidates(frame,settings,640,480),true,resolve,selected),
+            "An exposed unselected head allowed aiming at a covered selected chest.");
+        check(cs2::chooseTrackingTarget(cs2::aimCandidates(frame,settings,640,480),true,depth.available(),resolve,selected) ==
+            cs2::AimTracking::None && selected.pawn == 0,
+            "A covered selected chest kept tracking because an unselected head was exposed.");
+        check(cs2::chooseTrackingTarget(cs2::aimTrackingCandidates(frame,settings,640,480),true,depth.available(),resolve,selected) ==
+            cs2::AimTracking::Visible && selected.pawn == player.pawn && selected.joint == 0 && !selected.preferred && selected.screen.x >= 340,
+            "A covered preferred chest stopped tracking a partially exposed enemy instead of using its visible head.");
+        depth.classify(frame,settings);
+        check(frame.players[0].visibility == cs2::Visibility::Visible,
+            "ESP visibility incorrectly depended on aim body selection or activation.");
+        settings.aim.parts = 5;
+        check(cs2::chooseAimTarget(cs2::aimCandidates(frame,settings,640,480),true,resolve,selected) && selected.joint == 0,
+            "Multiple body selections did not skip the covered chest.");
+        depth.finish(); depth.classify(frame,settings);
+        check(frame.players[0].visibility == cs2::Visibility::Unknown && !depth.available(),
+            "Missing current-frame depth reused an old visibility color.");
+        check(cs2::chooseTrackingTarget(cs2::aimCandidates(frame,settings,640,480),true,depth.available(),resolve,selected) ==
+            cs2::AimTracking::None && selected.pawn == 0,"Losing current-frame depth retained a target.");
+        host.context->ClearDepthStencilView(view,D3D11_CLEAR_DEPTH,sampleAt(20),0); depth.observe(host.context,view);
+        check(depth.snapshot(host.context,matrix),"Covered scene snapshot failed.");
+        depth.classify(frame,settings);
+        check(frame.players[0].visibility == cs2::Visibility::Occluded &&
+            !cs2::chooseAimTarget(cs2::aimCandidates(frame,settings,640,480),true,resolve,selected),
+            "A fully covered enemy was visible or aimable.");
+        check(cs2::chooseTrackingTarget(cs2::aimCandidates(frame,settings,640,480),true,depth.available(),resolve,selected) ==
+            cs2::AimTracking::None && selected.pawn == 0,
+            "A fully covered selected head was still tracked.");
+        check(cs2::chooseTrackingTarget(cs2::aimTrackingCandidates(frame,settings,640,480),true,depth.available(),resolve,selected) ==
+            cs2::AimTracking::None && selected.pawn == 0,"Whole-body fallback tracked an enemy with no exposed body surface.");
+        settings.aim.parts = 1;
+        for (const bool limbOnly : {false,true}) {
+            depth.finish();
+            std::fill(pixels.begin(),pixels.end(),sampleAt(20));
+            if (limbOnly) {
+                frame.players[0].pose[7] = {8,0,40}; frame.players[0].pose[8] = {16,0,40}; frame.players[0].pose[9] = {16,-8,40};
+                for (unsigned y = 238; y < 242; ++y) for (unsigned x = 414; x < 418; ++x) pixels[y*640+x] = sampleAt(38);
+            } else pixels[240*640+355] = sampleAt(39.5f);
+            const D3D11_SUBRESOURCE_DATA partial{pixels.data(),640*sizeof(float),0};
+            ID3D11Texture2D* content{};
+            check(SUCCEEDED(host.device->CreateTexture2D(&desc,&partial,&content)),"Small exposed-surface fixture failed.");
+            host.context->CopyResource(texture,content); cs2::release(content); depth.observe(host.context,view);
+            check(depth.snapshot(host.context,matrix),"Small exposed-surface snapshot failed.");
+            check(cs2::chooseTrackingTarget(cs2::aimTrackingCandidates(frame,settings,640,480),true,depth.available(),resolve,selected) ==
+                cs2::AimTracking::Visible && selected.pawn == player.pawn &&
+                (limbOnly ? !selected.preferred && selected.joint == 8 && selected.screen.x >= 414 && selected.screen.x < 418 :
+                    selected.preferred && selected.joint == 0 && selected.screen.x >= 355 && selected.screen.x < 356),
+                 "A thin head edge or exposed limb between covered joints did not keep the partially visible enemy trackable.");
+            depth.classify(frame,settings);
+             check(frame.players[0].visibility == cs2::Visibility::Visible,
+                 "An exposed head edge or mid-limb surface was not classified as visible.");
+        }
+        for (const float clear : {0.0f,1.0f}) {
+            depth.finish(); host.context->ClearDepthStencilView(view,D3D11_CLEAR_DEPTH,clear,0); depth.observe(host.context,view);
+            check(depth.snapshot(host.context,matrix),"Empty depth fixture could not be read.");
+            depth.classify(frame,settings);
+            check(frame.players[0].visibility == cs2::Visibility::Unknown && !depth.visible(head),
+                "An empty depth sample guessed visibility instead of leaving it unknown.");
+        }
+        frame.players[0].pose.fill({1000,0,40}); depth.classify(frame,settings);
+        check(frame.players[0].visibility == cs2::Visibility::Unknown,"Off-screen body samples were marked visible.");
+        frame.players[0].hasPose = false; depth.classify(frame,settings);
+        check(frame.players[0].visibility == cs2::Visibility::Unknown,"Missing pose data guessed scene visibility.");
+        depth.reset(); cs2::release(lowView); cs2::release(lowTexture); cs2::release(view); cs2::release(texture);
+    }
+}
+void partialPlayerTracking(Host& host) {
+    ID3D11DeviceContext1* modern{};
+    check(SUCCEEDED(host.context->QueryInterface(__uuidof(ID3D11DeviceContext1),reinterpret_cast<void**>(&modern))),
+        "Crosshair-path depth fixtures require Direct3D 11.1 rectangular clears.");
+    Fixture fixture;
+    cs2::Game game; game.configure(fixture.offsets);
+    std::string error;
+    put(fixture.client,fixture.offsets.viewAngles,std::array<float,2>{-90,0});
+    const HWND foreground = GetForegroundWindow();
+    check(foreground != nullptr,"Crosshair-path input fixture has no foreground window.");
+    enum class Cover { None, Crosshair, Between, Behind, Player, Background, Sky, Partial };
+    const Cover sequence[] = {Cover::None,Cover::Crosshair,Cover::Partial,Cover::Between,Cover::Partial,
+        Cover::Behind,Cover::Player,Cover::Partial,Cover::Background,Cover::Sky,Cover::None};
+    for (const bool reversed : {false,true}) for (const unsigned width : {320U,640U}) for (const unsigned samples : {1U,4U}) {
+        const unsigned height = width*3/4;
+        const auto matrix = depthMatrix(reversed);
+        const auto sampleAt = [&](float z) { return (matrix[10]*z+matrix[11])/z; };
+        D3D11_TEXTURE2D_DESC desc{}; desc.Width = width; desc.Height = height; desc.MipLevels = desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R32_TYPELESS; desc.SampleDesc.Count = samples; desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+        ID3D11Texture2D* texture{}, *effect{};
+        check(SUCCEEDED(host.device->CreateTexture2D(&desc,nullptr,&texture)) &&
+            SUCCEEDED(host.device->CreateTexture2D(&desc,nullptr,&effect)),"Crosshair-path textures failed.");
+        D3D11_DEPTH_STENCIL_VIEW_DESC vd{}; vd.Format = DXGI_FORMAT_D32_FLOAT;
+        vd.ViewDimension = samples == 1 ? D3D11_DSV_DIMENSION_TEXTURE2D : D3D11_DSV_DIMENSION_TEXTURE2DMS;
+        ID3D11DepthStencilView* view{}, *effectView{};
+        check(SUCCEEDED(host.device->CreateDepthStencilView(texture,&vd,&view)) &&
+            SUCCEEDED(host.device->CreateDepthStencilView(effect,&vd,&effectView)),"Crosshair-path depth views failed.");
+        cs2::SceneDepth depth; depth.expect(host.device,640,480);
+        depth.cleared(view,D3D11_CLEAR_DEPTH,reversed ? 0.0f : 1.0f);
+        const auto rectangle = [&](const D3D11_RECT& area, float value) {
+            const FLOAT color[] = {value,0,0,0};
+            modern->ClearView(view,color,&area,1);
+        };
+        for (const cs2::Point direction : {cs2::Point{12,0},{-12,0},{0,12},{0,-12},{12,12},{12,-12},{-12,12},{-12,-12}}) {
+            cs2::Frame frame; frame.matrix = matrix; frame.localAlive = true; frame.localPawn = fixture.localPawn;
+            cs2::AimTarget target{{},{direction.x,direction.y,40},fixture.enemyPawn,0,0};
+            check(cs2::project(target.world,matrix,640,480,target.screen),"Crosshair-path target projection failed.");
+            const float dx = target.screen.x-320, dy = target.screen.y-240;
+            target.score = dx*dx+dy*dy;
+            const LONG targetX = static_cast<LONG>(target.screen.x*width/640), targetY = static_cast<LONG>(target.screen.y*height/480);
+            const LONG centreX = static_cast<LONG>(width/2), centreY = static_cast<LONG>(height/2);
+            // Cover the whole 4.5-unit head volume, including its outer visibility probes.
+            const LONG pad = static_cast<LONG>(width/16);
+            const D3D11_RECT player{targetX-pad,targetY-pad,targetX+pad+1,targetY+pad+1};
+            const D3D11_RECT crosshair{centreX-2,centreY-2,centreX+3,centreY+3};
+            const LONG middleX = (centreX+targetX)/2, middleY = (centreY+targetY)/2;
+            const D3D11_RECT between = std::abs(dx) >= std::abs(dy) ?
+                D3D11_RECT{middleX,0,middleX+1,static_cast<LONG>(height)} :
+                D3D11_RECT{0,middleY,static_cast<LONG>(width),middleY+1};
+            cs2::AimSettings settings; settings.enabled = settings.toggle = true;
+            cs2::AimActivation activation;
+            activation.update(settings,false,true);
+            check(activation.update(settings,true,true),"Crosshair-path fixture failed to latch Toggle mode.");
+            cs2::AimMotion motion;
+            for (const auto cover : sequence) {
+                depth.finish();
+                host.context->ClearDepthStencilView(view,D3D11_CLEAR_DEPTH,sampleAt(70),0);
+                if (cover != Cover::Background) rectangle(player,sampleAt(38));
+                if (cover == Cover::Crosshair) rectangle(crosshair,sampleAt(20));
+                if (cover == Cover::Between) rectangle(between,sampleAt(20));
+                if (cover == Cover::Behind) rectangle(between,sampleAt(60));
+                if (cover == Cover::Player) rectangle(player,sampleAt(20));
+                if (cover == Cover::Partial) {
+                    rectangle({player.left,player.top,targetX+1,player.bottom},sampleAt(20));
+                    rectangle(crosshair,sampleAt(20));
+                }
+                if (cover == Cover::Sky) rectangle(crosshair,reversed ? 0.0f : 1.0f);
+                // A later equal-sized effect includes the player but omits every wall.
+                host.context->ClearDepthStencilView(effectView,D3D11_CLEAR_DEPTH,sampleAt(38),0);
+                depth.observe(host.context,view); depth.observe(host.context,effectView);
+                check(depth.snapshot(host.context,matrix),"Crosshair-path scene snapshot failed.");
+                const bool expected = cover != Cover::Player;
+                cs2::AimTarget selected;
+                const auto tracking = cs2::chooseTrackingTarget({target},true,depth.available(),[&](cs2::AimTarget& candidate) {
+                    cs2::AimTarget exposed;
+                    if (!depth.findTrackable(candidate,exposed)) return false;
+                    candidate = exposed; return true;
+                },selected);
+                const bool correct = expected ? tracking == cs2::AimTracking::Visible && selected.pawn == fixture.enemyPawn :
+                    tracking == cs2::AimTracking::None && selected.pawn == 0;
+                if (!correct) {
+                    cs2::AimTarget body;
+                    std::fprintf(stderr,"Crosshair fixture: reversed=%d width=%u samples=%u direction=(%.0f,%.0f) cover=%u expected=%d tracking=%u bodyVisible=%d\n",
+                        reversed,width,samples,direction.x,direction.y,static_cast<unsigned>(cover),expected,
+                        static_cast<unsigned>(tracking),depth.findVisible(target,body));
+                }
+                check(correct,
+                    "Partial cover or farther scenery stopped tracking an exposed enemy, or full cover allowed tracking.");
+                const auto before = mouseInputCalls;
+                check(activation.update(settings,false,true) && activation.latched(),"Cover or a missing target cleared Toggle mode.");
+                if (tracking != cs2::AimTracking::None) {
+                    check(game.assist(fixture.client,frame,selected,motion,640,480,3,1.0/120,foreground,
+                        error,&captureMouseInput),"An exposed enemy surface failed to submit mouse input.");
+                } else motion.reset();
+                check(mouseInputCalls == before+(expected ? 1U : 0U),"Covered tracking submitted input, or clear tracking did not resume.");
+                if (cover == Cover::Crosshair || cover == Cover::Between) {
+                    cs2::AimTarget exposed;
+                    check(depth.findVisible(target,exposed),"Crosshair cover incorrectly changed the exposed player's ESP visibility.");
+                }
+            }
+            depth.finish();
+            check(!depth.snapshot(host.context,matrix) && activation.update(settings,false,true),
+                "Missing scene depth changed Toggle mode or reused a previous frame.");
+            cs2::AimTarget absent;
+            check(!depth.findTrackable(target,absent) && absent.pawn == 0,"Missing scene depth retained a trackable target.");
+            check(!activation.update(settings,true,true) && !activation.latched(),"User input could not turn Toggle mode off while tracking was paused.");
+        }
+        depth.reset(); cs2::release(effectView); cs2::release(view); cs2::release(effect); cs2::release(texture);
+    }
+    cs2::release(modern);
+}
+void sceneDepthReuse(Host& host) {
+    // Read from the running client's camera: near 6.5, far approximately 25,737, translated/rotated view.
+    const std::array<float,16> camera{0.592655957f,-0.459629357f,-1.239224E-9f,236.251129f,
+        -0.0308872722f,-0.0398267172f,1.33238077f,-82.258194f,
+        0.612555742f,0.789842546f,0.03780977f,-69.52537f,
+        0.612401068f,0.789643049f,0.0378002226f,-63.0078125f};
+    cs2::Vec3 eye;
+    check(cs2::cameraOrigin(camera,eye),"The live-camera regression fixture could not reconstruct its eye.");
+    const cs2::Vec3 forward{camera[12],camera[13],camera[14]};
+    const auto world = [&](float units) { return cs2::Vec3{eye.x+forward.x*units,eye.y+forward.y*units,eye.z+forward.z*units}; };
+    const D3D11_VIEWPORT viewport{64,48,512,384,0.15f,0.85f};
+    D3D11_DEPTH_STENCIL_DESC disabledDesc{}; disabledDesc.DepthFunc = D3D11_COMPARISON_ALWAYS;
+    ID3D11DepthStencilState* disabled{};
+    check(SUCCEEDED(host.device->CreateDepthStencilState(&disabledDesc,&disabled)),"Depth-write-disabled effect fixture failed.");
+    for (const bool deferred : {false,true}) for (const bool reversed : {false,true}) for (const unsigned samples : {1U,4U})
+        for (const bool unbindFirst : {false,true}) {
+        ID3D11DeviceContext* context = host.context;
+        if (deferred) check(SUCCEEDED(host.device->CreateDeferredContext(0,&context)),"Depth-reuse deferred context failed.");
+        ID3D11DeviceContext1* modern{};
+        check(SUCCEEDED(context->QueryInterface(__uuidof(ID3D11DeviceContext1),reinterpret_cast<void**>(&modern))),
+            "Depth-reuse rectangular clear context failed.");
+        D3D11_TEXTURE2D_DESC desc{}; desc.Width = 640; desc.Height = 480; desc.MipLevels = desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R32_TYPELESS; desc.SampleDesc.Count = samples; desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+        ID3D11Texture2D* texture{};
+        check(SUCCEEDED(host.device->CreateTexture2D(&desc,nullptr,&texture)),"Depth-reuse source texture failed.");
+        D3D11_DEPTH_STENCIL_VIEW_DESC vd{}; vd.Format = DXGI_FORMAT_D32_FLOAT;
+        vd.ViewDimension = samples == 1 ? D3D11_DSV_DIMENSION_TEXTURE2D : D3D11_DSV_DIMENSION_TEXTURE2DMS;
+        ID3D11DepthStencilView* view{};
+        check(SUCCEEDED(host.device->CreateDepthStencilView(texture,&vd,&view)),"Depth-reuse source view failed.");
+        cs2::SceneDepth depth; depth.expect(host.device,640,480);
+        cs2::AimSettings activationSettings; activationSettings.enabled = activationSettings.toggle = true;
+        cs2::AimActivation activation; activation.update(activationSettings,false,true); activation.update(activationSettings,true,true);
+        const auto sampleAt = [&](float units) {
+            const auto point = world(units);
+            const float w = camera[12]*point.x+camera[13]*point.y+camera[14]*point.z+camera[15];
+            const float z = camera[8]*point.x+camera[9]*point.y+camera[10]*point.z+camera[11];
+            return viewport.MinDepth+(viewport.MaxDepth-viewport.MinDepth)*(reversed ? 1-z/w : z/w);
+        };
+        const auto rectangle = [&](const D3D11_RECT& area, float value) {
+            const FLOAT color[] = {value,0,0,0}; modern->ClearView(view,color,&area,1);
+        };
+        const cs2::AimTarget target{{320,240},world(600),1,0,0};
+        for (const bool covered : {false,true,false}) {
+            depth.finish();
+            context->RSSetViewports(1,&viewport); depth.viewport(context,1,&viewport);
+            context->OMSetDepthStencilState(nullptr,0); depth.depthState(context,nullptr);
+            depth.observe(context,view);
+            // The initial clear follows binding; it must not preserve unrendered or stale data.
+            depth.cleared(view,D3D11_CLEAR_DEPTH,reversed ? 0.0f : 1.0f,context);
+            context->ClearDepthStencilView(view,D3D11_CLEAR_DEPTH,reversed ? 0.0f : 1.0f,0);
+            rectangle({64,48,576,432},sampleAt(1200));
+            rectangle({64,280,576,432},sampleAt(80)); // Foreground wall below the exposed enemy.
+            if (covered) rectangle({304,224,336,256},sampleAt(80));
+            for (int i = 0; i < 4; ++i) depth.draw(context);
+            auto effectViewport = viewport; effectViewport.MinDepth = 0; effectViewport.MaxDepth = 1;
+            context->RSSetViewports(1,&effectViewport); depth.viewport(context,1,&effectViewport);
+            depth.draw(context);
+            if (unbindFirst) depth.observe(context,nullptr,false);
+            // Later weapon/effect work reuses the exact same texture with a different depth convention.
+            depth.cleared(view,D3D11_CLEAR_DEPTH,reversed ? 1.0f : 0.0f,context);
+            context->ClearDepthStencilView(view,D3D11_CLEAR_DEPTH,reversed ? 1.0f : 0.0f,0);
+            if (unbindFirst) depth.observe(context,view);
+            rectangle({0,0,640,480},sampleAt(80));
+            context->OMSetDepthStencilState(samples == 1 ? disabled : nullptr,0);
+            depth.depthState(context,samples == 1 ? disabled : nullptr);
+            for (unsigned i = 0; i < (samples == 1 ? 8U : 1U); ++i) depth.draw(context);
+            depth.observe(context,nullptr,false);
+            ID3D11CommandList* commands{};
+            if (deferred) {
+                check(SUCCEEDED(context->FinishCommandList(FALSE,&commands)),"Depth-reuse deferred command list failed.");
+                host.context->ExecuteCommandList(commands,TRUE);
+            }
+            check(depth.snapshot(host.context,camera),"Preserved scene depth could not be read after reuse.");
+            check(depth.status().find("preserved (5 draws)") != std::string::npos &&
+                depth.status().find(reversed ? "reversed Z" : "normal Z") != std::string::npos,
+                "A later effect or its depth convention replaced the completed world pass.");
+            cs2::AimTarget selected;
+            check(covered ? !depth.findTrackable(target,selected) && selected.pawn == 0 :
+                depth.findTrackable(target,selected) && selected.pawn == 1,
+                "A foreground wall away from the target, deeper scenery, a reused buffer or viewport range incorrectly changed visibility.");
+            check(activation.update(activationSettings,false,true) && activation.latched(),"A depth-reuse or full-cover pause cleared Toggle mode.");
+            cs2::release(commands);
+        }
+        depth.reset(); cs2::release(view); cs2::release(texture); cs2::release(modern);
+        if (deferred) cs2::release(context);
+    }
+    cs2::release(disabled);
+    host.context->OMSetDepthStencilState(nullptr,0);
+    const D3D11_VIEWPORT full{0,0,640,480,0,1}; host.context->RSSetViewports(1,&full);
+}
+void saveBodyPreview(const std::wstring& path, const D3D11_MAPPED_SUBRESOURCE& mapped) {
+    FILE* file = _wfopen(path.c_str(),L"wb");
+    check(file != nullptr,"Body preview file could not be opened.");
+    BITMAPFILEHEADER header{}; header.bfType = 0x4D42; header.bfOffBits = sizeof(header)+sizeof(BITMAPINFOHEADER);
+    header.bfSize = header.bfOffBits+640*480*4;
+    BITMAPINFOHEADER info{}; info.biSize = sizeof(info); info.biWidth = 640; info.biHeight = -480;
+    info.biPlanes = 1; info.biBitCount = 32; info.biCompression = BI_RGB;
+    std::fwrite(&header,1,sizeof(header),file); std::fwrite(&info,1,sizeof(info),file);
+    std::array<std::uint8_t,640*4> row{};
+    for (unsigned y = 0; y < 480; ++y) {
+        std::memcpy(row.data(),static_cast<const std::uint8_t*>(mapped.pData)+y*mapped.RowPitch,row.size());
+        for (unsigned x = 0; x < 640; ++x) std::swap(row[x*4],row[x*4+2]);
+        std::fwrite(row.data(),1,row.size(),file);
+    }
+    std::fclose(file);
+}
+void rendering(Host& host, const std::wstring& root) {
     cs2::Renderer renderer;
     check(renderer.initialize(host.chain),"D3D11 overlay shader/font initialization failed.");
     ID3D11Texture2D* buffer{};
@@ -670,6 +1107,11 @@ void rendering(Host& host) {
     const D3D11_QUERY_DESC query{D3D11_QUERY_OCCLUSION_PREDICATE,0};
     check(SUCCEEDED(host.device->CreatePredicate(&query,&predicate)),"Test predicate failed.");
     host.context->SetPredication(predicate,FALSE);
+    ID3D11Buffer* gameConstants{};
+    D3D11_BUFFER_DESC constantDesc{};
+    constantDesc.ByteWidth = 32; constantDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    check(SUCCEEDED(host.device->CreateBuffer(&constantDesc,nullptr,&gameConstants)),"Test pixel constants failed.");
+    host.context->PSSetConstantBuffers(0,1,&gameConstants);
     host.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
     const D3D11_VIEWPORT viewport{4,6,400,300,0,1}; host.context->RSSetViewports(1,&viewport);
     renderer.begin(640,480); renderer.rect(100,100,100,80,{1,0,0,1}); renderer.text(30,30,"Native font / Built by Olivia",{1,1,1,1});
@@ -706,6 +1148,7 @@ void rendering(Host& host) {
         {8,0,55},{14,0,44},{12,0,34},{-5,0,34},{-5,0,18},{-5,0,2},{5,0,34},{5,0,18},{5,0,2}}};
     auto visibleFrame = glowFrame;
     visibleFrame.players.push_back(glowPlayer);
+    visibleFrame.players[0].visibility = cs2::Visibility::Occluded;
     cs2::Settings glowSettings;
     glowSettings.boxes = glowSettings.names = glowSettings.health = glowSettings.distances = false;
     glowSettings.spottingColors = false; glowSettings.maxDistance = 0;
@@ -714,18 +1157,98 @@ void rendering(Host& host) {
     check(renderer.flush(host.chain),"Layered body glow draw failed.");
     host.context->CopyResource(staging,buffer);
     check(SUCCEEDED(host.context->Map(staging,0,D3D11_MAP_READ,0,&mapped)),"Body glow readback failed.");
-    std::size_t translucentCorePixels{}, coloredHaloPixels{};
+    std::size_t bodyPixels{}, coloredHaloPixels{}, whiteSkeletonPixels{}, shadedPixels{}, brightPixels{};
     for (int y = 35; y < 280; ++y) for (int x = 240; x < 400; ++x) {
         const auto* sample = static_cast<const std::uint8_t*>(mapped.pData)+static_cast<std::size_t>(y)*mapped.RowPitch+x*4;
-        if (sample[0] > 45 && sample[1] > 35 && sample[2] > 30 && sample[0] < 245) ++translucentCorePixels;
-        if (sample[0] > 18 && sample[0] > sample[1]+4 && sample[1] >= sample[2]) ++coloredHaloPixels;
+        if (sample[0] > 95 && sample[1] < sample[0]/2 && sample[2] < sample[0]/2) ++bodyPixels;
+        if (sample[0] > 8 && sample[0] < 95 && sample[0] > sample[1]*2 && sample[0] > sample[2]*2) ++coloredHaloPixels;
+        if (sample[0] > 110 && sample[1] > 110 && sample[2] > 110) ++whiteSkeletonPixels;
+        if (sample[0] > 110 && sample[0] < 175) ++shadedPixels;
+        if (sample[0] > 200 && sample[1] < 90 && sample[2] < 90) ++brightPixels;
     }
-    check(translucentCorePixels > 100,"Body glow lost its translucent core.");
+    check(bodyPixels > 100,"Body glow lost its saturated body fill.");
+    check(shadedPixels > 100 && brightPixels > 100,"Body glow lost its surface shading or bright highlights.");
     check(coloredHaloPixels > 100,"Body glow lost its tinted outer bloom.");
-    host.context->Unmap(staging,0); cs2::release(staging); cs2::release(buffer);
+    check(whiteSkeletonPixels == 0,"Body glow still draws a white skeleton over the body fill.");
+    for (int y = 122; y < 146; ++y) for (int x = 316; x <= 324; ++x) {
+        const auto* sample = static_cast<const std::uint8_t*>(mapped.pData)+static_cast<std::size_t>(y)*mapped.RowPitch+x*4;
+        check(sample[0] > 70,"Body glow has a gap through the filled torso silhouette.");
+    }
+    saveBodyPreview(join(root,L"build\\internal\\body-glow-covered-preview.bmp"),mapped);
+    host.context->Unmap(staging,0);
+    ID3D11Buffer* restoredConstants{};
+    host.context->PSGetConstantBuffers(0,1,&restoredConstants);
+    check(restoredConstants == gameConstants,"Body shader did not restore the game's pixel constants.");
+    cs2::release(restoredConstants);
+    glowSettings.spottingColors = true;
+    for (const auto visibility : {cs2::Visibility::Visible,cs2::Visibility::Occluded,cs2::Visibility::Unknown}) {
+        visibleFrame.players[0].visibility = visibility;
+        host.context->ClearRenderTargetView(target,black);
+        renderer.begin(640,480); renderer.frame(visibleFrame,glowSettings);
+        check(renderer.flush(host.chain),"Visibility-colored glow did not draw.");
+        host.context->CopyResource(staging,buffer);
+        check(SUCCEEDED(host.context->Map(staging,0,D3D11_MAP_READ,0,&mapped)),"Visibility-colored glow readback failed.");
+        const auto* centre = static_cast<const std::uint8_t*>(mapped.pData)+82*mapped.RowPitch+320*4;
+        const auto* side = centre+4*4;
+        check(std::abs(static_cast<int>(centre[0])-side[0]) < 65 && std::abs(static_cast<int>(centre[1])-side[1]) < 65,
+            "Overlapping silhouette parts draw an abrupt skeleton stripe.");
+        if (visibility == cs2::Visibility::Visible) {
+            check(centre[1] > centre[0]*2 && centre[1] > centre[2],"Exposed enemy glow was not green.");
+            saveBodyPreview(join(root,L"build\\internal\\body-glow-visible-preview.bmp"),mapped);
+        } else if (visibility == cs2::Visibility::Occluded)
+            check(centre[0] > centre[1]*2 && centre[0] > centre[2]*2,"Covered enemy glow was not red.");
+        else check(std::abs(static_cast<int>(centre[0])-centre[1]) < 15 && std::abs(static_cast<int>(centre[1])-centre[2]) < 15,
+            "Unavailable scene visibility was not neutral grey.");
+        host.context->Unmap(staging,0);
+    }
+    glowSettings.spottingColors = false;
+    for (const auto visibility : {cs2::Visibility::Visible,cs2::Visibility::Occluded}) {
+        visibleFrame.players[0].visibility = visibility;
+        host.context->ClearRenderTargetView(target,black);
+        renderer.begin(640,480); renderer.frame(visibleFrame,glowSettings);
+        check(renderer.flush(host.chain),"Visibility-only body glow draw failed.");
+        host.context->CopyResource(staging,buffer);
+        check(SUCCEEDED(host.context->Map(staging,0,D3D11_MAP_READ,0,&mapped)),"Visibility-only body glow readback failed.");
+        const auto* centre = static_cast<const std::uint8_t*>(mapped.pData)+82*mapped.RowPitch+320*4;
+        if (visibility == cs2::Visibility::Visible)
+            check(centre[1] > centre[0]*2 && centre[1] > centre[2],"Visible body glow lost green when ESP visibility colors were off.");
+        else check(centre[0] > centre[1]*2 && centre[0] > centre[2]*2,"Occluded body glow lost red when ESP visibility colors were off.");
+        host.context->Unmap(staging,0);
+    }
+    glowSettings = cs2::Settings{}; glowSettings.maxDistance = 0; glowSettings.aim.enabled = true;
+    visibleFrame.players[0].health = visibleFrame.players[0].maxHealth = 100;
+    visibleFrame.players[0].name = "Wall check fixture"; visibleFrame.players[0].metres = 10;
+    for (const bool colors : {false,true}) for (const bool teammate : {false,true}) {
+        glowSettings.spottingColors = colors; glowSettings.teammates = true;
+        visibleFrame.players[0].team = teammate ? visibleFrame.team : 3;
+        for (const cs2::Visibility visibility : {cs2::Visibility::Visible,cs2::Visibility::Occluded,
+            cs2::Visibility::Unknown,cs2::Visibility::Visible}) for (unsigned mode = 0; mode < 3; ++mode) {
+            visibleFrame.players[0].visibility = visibility;
+            glowSettings.aim.enabled = mode != 2; glowSettings.aim.wallCheck = mode != 1;
+            host.context->ClearRenderTargetView(target,black);
+            renderer.begin(640,480); renderer.frame(visibleFrame,glowSettings);
+            // An invisible marker keeps flush valid when wall check suppresses the whole player.
+            renderer.rect(0,0,1,1,{0,0,0,1});
+            check(renderer.flush(host.chain),"Wall-check overlay draw failed.");
+            host.context->CopyResource(staging,buffer);
+            check(SUCCEEDED(host.context->Map(staging,0,D3D11_MAP_READ,0,&mapped)),"Wall-check overlay readback failed.");
+            std::size_t drawnPixels = 0;
+            for (unsigned y = 0; y < 480; ++y) for (unsigned x = 0; x < 640; ++x) {
+                const auto* sample = static_cast<const std::uint8_t*>(mapped.pData)+y*mapped.RowPitch+x*4;
+                if (sample[0] || sample[1] || sample[2]) ++drawnPixels;
+            }
+            host.context->Unmap(staging,0);
+             check(drawnPixels > 100,
+                 "Aim Helper wall check incorrectly changed ESP rendering.");
+        }
+    }
+    cs2::release(staging); cs2::release(buffer);
     ID3D11UnorderedAccessView* noOutput{};
     host.context->OMSetRenderTargetsAndUnorderedAccessViews(0,nullptr,nullptr,1,1,&noOutput,&initial);
     cs2::release(unordered); cs2::release(outputBuffer); cs2::release(target);
+    ID3D11Buffer* noConstants{};
+    host.context->PSSetConstantBuffers(0,1,&noConstants);
+    cs2::release(gameConstants);
     check(SUCCEEDED(host.chain->ResizeBuffers(0,800,600,DXGI_FORMAT_UNKNOWN,0)),"Overlay retained a backbuffer across resize.");
     renderer.begin(800,600); renderer.menu(cs2::Settings{},cs2::MenuState{},"Native fixture ready","Aim paused / close the menu.");
     check(renderer.flush(host.chain),"Overlay draw after resize failed.");
@@ -791,6 +1314,44 @@ void lifecycle(Host& host, const std::wstring& runtimeDirectory) {
     check(library != nullptr,"Internal DLL LoadLibrary failed.");
     HANDLE events[] = {ready,failed};
     check(WaitForMultipleObjects(2,events,FALSE,20000) == WAIT_OBJECT_0,"Internal hooks did not initialize in the isolated host.");
+    {
+        D3D11_TEXTURE2D_DESC desc{}; desc.Width = 640; desc.Height = 480; desc.MipLevels = desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R32_TYPELESS; desc.SampleDesc.Count = 1; desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+        std::vector<float> pixels(640*480,(depthMatrix(true)[10]*19+depthMatrix(true)[11])/19);
+        const D3D11_SUBRESOURCE_DATA data{pixels.data(),640*sizeof(float),0};
+        ID3D11Texture2D* content{}, *texture{}; ID3D11DepthStencilView* view{};
+        check(SUCCEEDED(host.device->CreateTexture2D(&desc,&data,&content)) && SUCCEEDED(host.device->CreateTexture2D(&desc,nullptr,&texture)),
+            "Hooked-clear depth fixture failed.");
+        D3D11_DEPTH_STENCIL_VIEW_DESC vd{}; vd.Format = DXGI_FORMAT_D32_FLOAT; vd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+        check(SUCCEEDED(host.device->CreateDepthStencilView(texture,&vd,&view)),"Hooked-clear depth view failed.");
+        cs2::SceneDepth depth; depth.expect(host.device,640,480);
+        const cs2::AimTarget target{{320,240},{0,0,20},1,0,0};
+        host.context->ClearDepthStencilView(view,D3D11_CLEAR_DEPTH,0,0);
+        host.context->CopyResource(texture,content); depth.observe(host.context,view);
+        check(depth.snapshot(host.context,depthMatrix(false)) && depth.visible(target) && depth.status().find("reversed Z") != std::string::npos,
+            "The installed ClearDepthStencilView hook did not fix the camera/render convention mismatch.");
+        depth.finish();
+        ID3D11DeviceContext1* modern{};
+        if (SUCCEEDED(host.context->QueryInterface(__uuidof(ID3D11DeviceContext1),reinterpret_cast<void**>(&modern)))) {
+            depth.cleared(view,D3D11_CLEAR_DEPTH,1.0f);
+            const FLOAT clear[] = {0,0,0,0}; modern->ClearView(view,clear,nullptr,0);
+            host.context->CopyResource(texture,content); depth.observe(host.context,view);
+            check(depth.snapshot(host.context,depthMatrix(false)) && depth.visible(target) && depth.status().find("reversed Z") != std::string::npos,
+                "The installed ClearView hook did not preserve the actual depth convention.");
+            depth.finish(); depth.cleared(view,D3D11_CLEAR_DEPTH,1.0f);
+            const D3D11_RECT full{0,0,640,480}; modern->ClearView(view,clear,&full,1);
+            host.context->CopyResource(texture,content); depth.observe(host.context,view);
+            check(depth.snapshot(host.context,depthMatrix(false)) && depth.visible(target) && depth.status().find("reversed Z") != std::string::npos,
+                "A full-size ClearView rectangle did not establish the render depth convention.");
+            depth.finish();
+            const D3D11_RECT partial{0,0,20,20}; const FLOAT otherClear[] = {1,1,1,1};
+            modern->ClearView(view,otherClear,&partial,1);
+            depth.observe(host.context,view);
+            check(depth.snapshot(host.context,depthMatrix(false)) && depth.visible(target) && depth.status().find("reversed Z") != std::string::npos,
+                "A partial effect clear replaced the scene's depth convention.");
+        }
+        depth.reset(); cs2::release(modern); cs2::release(view); cs2::release(content); cs2::release(texture);
+    }
     ShowWindow(host.window,SW_SHOWNOACTIVATE);
     SetForegroundWindow(host.window); host.pump();
     for (int i = 0; i < 3; ++i) { host.chain->Present(0,0); host.pump(); }
@@ -825,6 +1386,24 @@ void lifecycle(Host& host, const std::wstring& runtimeDirectory) {
     check(SUCCEEDED(host.chain->Present(0,0)),"Present was not usable after DLL unload.");
     CloseHandle(stop); CloseHandle(ready); CloseHandle(failed); CloseHandle(rendered);
     ShowWindow(host.window,SW_HIDE);
+}
+void loaderDiagnostics() {
+    std::wstring commandLine;
+    check(cs2::loader::processCommandLine(GetCurrentProcess(),commandLine) && !commandLine.empty(),
+        "Loader could not read the process launch arguments.");
+    check(cs2::loader::hasLaunchOption(L"\"C:\\Program Files\\CS2\\cs2.exe\" -steam -insecure",L"-insecure"),
+        "Loader missed the local-practice launch option.");
+    check(cs2::loader::hasLaunchOption(L"cs2.exe\t\"-ALLOW_THIRD_PARTY_SOFTWARE\" -dx11",L"-allow_third_party_software"),
+        "Loader missed a quoted or uppercase third-party launch option.");
+    check(!cs2::loader::hasLaunchOption(L"cs2.exe -insecure_extra",L"-insecure") &&
+        !cs2::loader::hasLaunchOption(L"\"C:\\-insecure\\cs2.exe\" -steam",L"-insecure") &&
+        !cs2::loader::hasLaunchOption(L"cs2.exe \"value -insecure\"",L"-insecure"),
+        "Loader mistook a filename, suffix or quoted value for a launch option.");
+    std::wstring error;
+    check(!cs2::loader::load(GetCurrentProcessId(),L"",error) && error.find(L"path") != std::wstring::npos,
+        "Loader did not reject an empty DLL path before creating a thread.");
+    check(!cs2::loader::load(GetCurrentProcessId(),std::wstring(L"bad\0path",8),error),
+        "Loader accepted a DLL path with an embedded null.");
 }
 int childHost() {
     Host host;
@@ -863,9 +1442,26 @@ void remoteLoading(const std::wstring& runtimeDirectory) {
     cs2::loader::Handle failed(CreateEventW(nullptr,TRUE,FALSE,cs2::loader::eventName(L"Failed",process.dwProcessId).c_str()));
     check(ready && failed,"Child loader handshake failed.");
     std::wstring error;
+    std::wstring childCommand;
+    check(cs2::loader::processCommandLine(child.value,childCommand) &&
+        cs2::loader::hasLaunchOption(childCommand,L"--child-host"),"Loader could not inspect the child launch mode.");
+    std::array<wchar_t,MAX_PATH> invalidPath{};
+    check(GetTempFileNameW(runtimeDirectory.c_str(),L"ldr",0,invalidPath.data()) != 0,
+        "Invalid-DLL fixture could not be created.");
+    struct RemoveFixture {
+        const wchar_t* path;
+        ~RemoveFixture() { DeleteFileW(path); }
+    } removeFixture{invalidPath.data()};
+    check(!cs2::loader::load(process.dwProcessId,invalidPath.data(),error) &&
+        error.find(L"Loader thread return: 0x00000000") != std::wstring::npos &&
+        error.find(invalidPath.data()) != std::wstring::npos,
+        "Rejected DLL diagnostics omitted the loader return or exact DLL path.");
+    check(WaitForSingleObject(ready.value,0) == WAIT_TIMEOUT && WaitForSingleObject(child.value,0) == WAIT_TIMEOUT,
+        "A rejected DLL initialized the helper or terminated the host.");
     const bool loaded = cs2::loader::load(process.dwProcessId,dll,error);
     if (!loaded) std::fwprintf(stderr,L"Loader diagnostic: %ls\n",error.c_str());
     check(loaded,"The production DLL-loading path failed in the child host.");
+    check(error.empty(),"A successful DLL load retained an earlier failure diagnostic.");
     HANDLE events[] = {ready.value,failed.value};
     check(WaitForMultipleObjects(2,events,FALSE,20000) == WAIT_OBJECT_0,"Remotely loaded DLL did not initialize.");
     cs2::loader::Handle rendered(OpenEventW(SYNCHRONIZE,FALSE,cs2::loader::eventName(L"Frame",process.dwProcessId).c_str()));
@@ -889,9 +1485,9 @@ int wmain(int argc, wchar_t** argv) {
         check(argc == 2 || argc == 3,"Supply the project root and optional runtime directory.");
         const std::wstring root = argv[1];
         const std::wstring runtimeDirectory = argc == 3 ? argv[2] : join(root,L"bin\\internal");
-        configuration(root); memory(); aiming(); depthMath(); menuControls();
+        configuration(root); memory(); aiming(); depthMath(); menuControls(); loaderDiagnostics();
         Host host;
-        menuInput(host); sdlMenuInput(); rendering(host); menuPreview(host,root); depthReading(host); lifecycle(host,runtimeDirectory); lifecycle(host,runtimeDirectory); remoteLoading(runtimeDirectory);
+        menuInput(host); sdlMenuInput(); rendering(host,root); menuPreview(host,root); depthReading(host); depthConventions(host); partialCoverReading(host); partialPlayerTracking(host); sceneDepthReuse(host); lifecycle(host,runtimeDirectory); lifecycle(host,runtimeDirectory); remoteLoading(runtimeDirectory);
         std::printf("PASS: %d native checks; aim selection/activation/motion, GPU wall checks, config, poses, D3D11 state, resize, unload and child loader.\n",checks);
         return 0;
     } catch (const std::exception& ex) { std::fprintf(stderr,"FAIL: %s\n",ex.what()); return 1; }

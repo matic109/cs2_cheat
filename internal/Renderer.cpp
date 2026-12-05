@@ -6,6 +6,63 @@ namespace cs2 {
 namespace {
 constexpr std::size_t MaxVertices = 262144;
 constexpr float Pi = 3.14159265358979323846f;
+const char* BodyShader = R"hlsl(
+cbuffer BodySurface : register(b0) {
+    float4 joints[16];
+    float4 tint;
+    float4 shape;
+};
+struct P { float4 p:SV_POSITION; float2 uv:TEXCOORD0; float4 c:COLOR0; };
+float joinSurface(float a, float b) {
+    float h = saturate(0.5 + 0.5*(b-a)/shape.y);
+    return lerp(b,a,h)-shape.y*h*(1-h);
+}
+float capsule(float2 p, float4 a, float4 b) {
+    float2 axis = b.xy-a.xy;
+    float h = saturate(dot(p-a.xy,axis)/max(dot(axis,axis),0.0001));
+    return length(p-lerp(a.xy,b.xy,h))-lerp(a.z,b.z,h);
+}
+float torso(float2 p) {
+    float2 corners[4] = {joints[4].xy,joints[7].xy,joints[13].xy,joints[10].xy};
+    float distanceSquared = 1e20;
+    bool inside = false;
+    [unroll] for (int i = 0; i < 4; ++i) {
+        float2 a = corners[i], b = corners[(i+1)%4], axis = b-a;
+        float2 delta = p-a-axis*saturate(dot(p-a,axis)/max(dot(axis,axis),0.0001));
+        distanceSquared = min(distanceSquared,dot(delta,delta));
+        if ((a.y > p.y) != (b.y > p.y))
+            if (p.x < a.x+(p.y-a.y)*axis.x/axis.y) inside = !inside;
+    }
+    return sqrt(distanceSquared)*(inside ? -1 : 1);
+}
+float4 ps(P input):SV_TARGET {
+    static const int2 links[15] = {
+        int2(0,1),int2(1,2),int2(2,3),int2(2,4),int2(4,5),int2(5,6),
+        int2(2,7),int2(7,8),int2(8,9),int2(3,10),int2(10,11),int2(11,12),
+        int2(3,13),int2(13,14),int2(14,15)
+    };
+    float2 p = input.p.xy;
+    float distance = torso(p);
+    [unroll] for (int i = 0; i < 15; ++i)
+        distance = joinSurface(distance,capsule(p,joints[links[i].x],joints[links[i].y]));
+
+    // Shade the combined surface, so joints cannot accumulate translucent bone lines.
+    float coverage = saturate(0.5-distance/max(fwidth(distance),0.75));
+    float profile = saturate(1+min(distance,0)/shape.x);
+    float3 normal = normalize(float3(ddx(distance)*profile,-ddy(distance)*profile,
+        sqrt(max(1-profile*profile,0.025))));
+    float3 light = normalize(float3(-0.45,0.65,0.85));
+    float diffuse = saturate(dot(normal,light));
+    float specular = pow(saturate(dot(normal,normalize(light+float3(0,0,1)))),22);
+    float rim = pow(1-normal.z,2);
+    float3 surface = tint.rgb*(0.5+0.55*diffuse+0.4*rim)
+        + lerp(tint.rgb,float3(1,1,1),0.16)*specular*0.48;
+    float outside = max(distance,0)/shape.z;
+    float bloom = exp(-outside*outside*0.8)*0.32*saturate(4-outside);
+    float alpha = lerp(bloom,tint.a,coverage);
+    return float4(lerp(tint.rgb,saturate(surface),coverage),alpha);
+}
+)hlsl";
 std::size_t character(const std::string& text, std::size_t& i) {
     const auto first = static_cast<unsigned char>(text[i++]);
     if (first < 128) return first >= 32 ? first - 32 : 0;
@@ -41,6 +98,7 @@ struct State {
     D3D11_PRIMITIVE_TOPOLOGY topology{};
     ID3D11VertexShader* vertexShader{};
     ID3D11PixelShader* pixelShader{};
+    ID3D11Buffer* pixelConstants{};
     ID3D11GeometryShader* geometryShader{};
     ID3D11HullShader* hullShader{};
     ID3D11DomainShader* domainShader{};
@@ -63,6 +121,7 @@ struct State {
         context->IAGetPrimitiveTopology(&topology);
         context->VSGetShader(&vertexShader,vsClasses.data(),&vsCount);
         context->PSGetShader(&pixelShader,psClasses.data(),&psCount);
+        context->PSGetConstantBuffers(0,1,&pixelConstants);
         context->GSGetShader(&geometryShader,gsClasses.data(),&gsCount);
         context->HSGetShader(&hullShader,hsClasses.data(),&hsCount);
         context->DSGetShader(&domainShader,dsClasses.data(),&dsCount);
@@ -90,6 +149,7 @@ struct State {
         context->IASetPrimitiveTopology(topology);
         context->VSSetShader(vertexShader,vsClasses.data(),vsCount);
         context->PSSetShader(pixelShader,psClasses.data(),psCount);
+        context->PSSetConstantBuffers(0,1,&pixelConstants);
         context->GSSetShader(geometryShader,gsClasses.data(),gsCount);
         context->HSSetShader(hullShader,hsClasses.data(),hsCount);
         context->DSSetShader(domainShader,dsClasses.data(),dsCount);
@@ -99,7 +159,7 @@ struct State {
         for (auto*& item : target) release(item);
         release(depthTarget); release(blend); release(depth); release(raster); release(layout); release(vertexBuffer);
         release(vertexShader); release(pixelShader); release(geometryShader); release(hullShader); release(domainShader);
-        release(resource); release(sampler);
+        release(resource); release(sampler); release(pixelConstants);
         release(predicate);
         for (auto*& item : unordered) release(item);
         for (auto* classes : {&vsClasses,&psClasses,&gsClasses,&hsClasses,&dsClasses})
@@ -110,7 +170,9 @@ struct State {
 
 void Renderer::reset() {
     release(vertices_); release(vertexShader_); release(pixelShader_); release(layout_); release(atlas_);
+    release(bodyShader_); release(bodyConstants_);
     release(sampler_); release(blend_); release(depth_); release(raster_); release(context_); release(device_);
+    batch_.clear(); bodies_.clear();
     capacity_ = 0;
 }
 bool Renderer::initialize(IDXGISwapChain* chain) {
@@ -140,6 +202,15 @@ bool Renderer::initialize(IDXGISwapChain* chain) {
     };
     if (SUCCEEDED(hr)) hr = device_->CreateInputLayout(elements,3,vs->GetBufferPointer(),vs->GetBufferSize(),&layout_);
     release(vs); release(ps);
+    if (SUCCEEDED(hr)) hr = D3DCompile(BodyShader,std::strlen(BodyShader),nullptr,nullptr,nullptr,
+        "ps","ps_4_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&ps,&messages);
+    release(messages);
+    if (SUCCEEDED(hr)) hr = device_->CreatePixelShader(ps->GetBufferPointer(),ps->GetBufferSize(),nullptr,&bodyShader_);
+    release(ps);
+    D3D11_BUFFER_DESC constants{};
+    constants.ByteWidth = sizeof(BodySurface); constants.Usage = D3D11_USAGE_DYNAMIC;
+    constants.BindFlags = D3D11_BIND_CONSTANT_BUFFER; constants.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (SUCCEEDED(hr)) hr = device_->CreateBuffer(&constants,nullptr,&bodyConstants_);
     D3D11_BLEND_DESC blend{};
     auto& target = blend.RenderTarget[0];
     target.BlendEnable = TRUE;
@@ -161,6 +232,7 @@ bool Renderer::initialize(IDXGISwapChain* chain) {
     if (SUCCEEDED(hr)) hr = device_->CreateSamplerState(&sampler,&sampler_);
     if (FAILED(hr) || !font()) { reset(); return false; }
     batch_.reserve(32768);
+    bodies_.reserve(64);
     return true;
 }
 bool Renderer::font() {
@@ -213,7 +285,9 @@ bool Renderer::font() {
     release(texture);
     return SUCCEEDED(hr);
 }
-void Renderer::begin(float width, float height) { width_ = width; height_ = height; batch_.clear(); }
+void Renderer::begin(float width, float height) {
+    width_ = width; height_ = height; batch_.clear(); bodies_.clear();
+}
 void Renderer::triangle(Point a, Point b, Point c, Color color) {
     if (batch_.size()+3 > MaxVertices || width_ <= 0 || height_ <= 0) return;
     for (const Point p : {a,b,c}) batch_.push_back({2*p.x/width_-1,1-2*p.y/height_,
@@ -261,6 +335,8 @@ void Renderer::text(float x, float y, const std::string& value, Color color, boo
     }
 }
 void Renderer::body(const Player& player, const Frame& frame, Color color) {
+    if (bodies_.size() >= 64 || batch_.size()+6 > MaxVertices ||
+        !std::isfinite(width_) || !std::isfinite(height_) || width_ <= 0 || height_ <= 0) return;
     std::array<Point,JointCount> points{};
     for (std::size_t i = 0; i < JointCount; ++i)
         if (!project(player.pose[i],frame.matrix,width_,height_,points[i])) return;
@@ -272,43 +348,30 @@ void Renderer::body(const Player& player, const Frame& frame, Color color) {
         radius = std::max(radius,std::sqrt(dx*dx+dy*dy));
     }
     radius = std::min(radius,height_*0.12f);
-    Color outerGlow = color; outerGlow.a = 0.07f;
-    Color middleGlow = color; middleGlow.a = 0.12f;
-    Color innerGlow = color; innerGlow.a = 0.19f;
-    Color rim = color; rim.a = 0.48f;
-    const Color core{1,1,1,0.32f};
-    const auto strokes = [&](float scale, float padding, float cap, Color tint) {
-        for (std::size_t i = 0; i < std::size(Links); ++i) {
-            float proportion = 0.82f;
-            if (i == 0 || i == 1 || i == 3 || i == 6 || i == 9 || i == 12) proportion = 1.12f;
-            else if (i == 2) proportion = 1.55f;
-            const float thickness = std::min((radius*scale+padding)*proportion,height_*cap);
-            line(points[Links[i][0]],points[Links[i][1]],thickness,tint);
-        }
-    };
-    const auto joints = [&](float scale, Color tint) {
-        for (std::size_t i = 0; i < points.size(); ++i) {
-            const float jointScale = i == 0 ? 1.35f : (i == 1 ? 0.88f : 0.72f);
-            circle(points[i],(radius*jointScale+1.5f)*scale,tint);
-        }
-    };
-
-    // Bone-specific widths keep the glow close to the pose; translucent cores preserve detail.
-    strokes(2.7f,8,0.085f,outerGlow); joints(1.45f,outerGlow);
-    strokes(2.0f,5,0.065f,middleGlow);
-    strokes(1.35f,3,0.048f,innerGlow); joints(1.0f,innerGlow);
-
-    Color bodyFill = color; bodyFill.a = 0.12f;
-    triangle(points[1],points[4],points[7],bodyFill);
-    triangle(points[1],points[7],points[2],bodyFill);
-    triangle(points[2],points[4],points[10],bodyFill);
-    triangle(points[2],points[10],points[3],bodyFill);
-    triangle(points[2],points[3],points[13],bodyFill);
-    triangle(points[2],points[13],points[7],bodyFill);
-
-    strokes(0.82f,1.5f,0.03f,rim);
-    strokes(0.45f,1,0.022f,core); joints(0.58f,core);
-    circle(points[0],radius*0.78f+1,core);
+    static constexpr float proportions[JointCount] = {1.22f,0.72f,1.45f,1.48f,0.92f,0.78f,0.68f,
+        0.92f,0.78f,0.68f,1.15f,0.84f,0.68f,1.15f,0.84f,0.68f};
+    const float softness = std::clamp(radius*0.3f,1.25f,6.0f);
+    BodyDraw draw;
+    draw.firstVertex = batch_.size();
+    draw.surface.tint = color; draw.surface.tint.a = 0.84f;
+    draw.surface.shape = {radius,std::max(radius*0.28f,0.8f),softness,0};
+    Box bounds{width_,height_,0,0};
+    for (std::size_t i = 0; i < JointCount; ++i) {
+        const float size = radius*proportions[i];
+        draw.surface.joints[i] = {points[i].x,points[i].y,size,0};
+        bounds.left = std::min(bounds.left,points[i].x-size);
+        bounds.top = std::min(bounds.top,points[i].y-size);
+        bounds.right = std::max(bounds.right,points[i].x+size);
+        bounds.bottom = std::max(bounds.bottom,points[i].y+size);
+    }
+    const float padding = softness*4+draw.surface.shape[1];
+    bounds.left = std::max(0.0f,std::floor(bounds.left-padding));
+    bounds.top = std::max(0.0f,std::floor(bounds.top-padding));
+    bounds.right = std::min(width_,std::ceil(bounds.right+padding));
+    bounds.bottom = std::min(height_,std::ceil(bounds.bottom+padding));
+    if (bounds.right <= bounds.left || bounds.bottom <= bounds.top) return;
+    rect(bounds.left,bounds.top,bounds.right-bounds.left,bounds.bottom-bounds.top,color);
+    bodies_.push_back(draw);
 }
 void Renderer::frame(const Frame& frame, const Settings& settings) {
     if (!settings.enabled) return;
@@ -317,11 +380,15 @@ void Renderer::frame(const Frame& frame, const Settings& settings) {
             (settings.maxDistance > 0 && player.metres > settings.maxDistance)) continue;
         Box box;
         if (!hitboxBox(player,frame.matrix,width_,height_,box)) continue;
-        Color color{1.0f,0.52f,0.4f,1};
+        Color color{1.0f,0.28f,0.3f,1};
         if (player.team == frame.team) color = {0.39f,0.83f,0.82f,1};
-        else if (settings.spottingColors && player.visibility == Visibility::Spotted) color = {0.4f,0.88f,0.63f,1};
+        else if (settings.spottingColors && player.visibility == Visibility::Visible) color = {0.3f,0.92f,0.5f,1};
         else if (settings.spottingColors && player.visibility == Visibility::Unknown) color = {0.64f,0.68f,0.76f,1};
-        if (settings.glow && player.hasPose) body(player,frame,color);
+        Color glowColor{1.0f,0.07f,0.10f,1};
+        if (player.team == frame.team) glowColor = {0.39f,0.83f,0.82f,1};
+        else if (player.visibility == Visibility::Visible) glowColor = {0.08f,1.0f,0.24f,1};
+        else if (player.visibility == Visibility::Unknown) glowColor = {0.68f,0.68f,0.68f,1};
+        if (settings.glow && player.hasPose) body(player,frame,glowColor);
         if (settings.boxes) {
             const Point corners[] = {{box.left,box.top},{box.right,box.top},{box.right,box.bottom},{box.left,box.bottom}};
             for (int i = 0; i < 4; ++i) {
@@ -479,7 +546,7 @@ void Renderer::menu(const Settings& s, const MenuState& state, const std::string
     const bool master = state.aimPage ? s.aim.enabled : s.enabled;
     rounded({516,91,32,14},7,master ? accent : border); disc(master ? 541.0f : 523.0f,98,5,master ? white : muted);
     if (state.aimPage) {
-        card({580,81,320,215},"Target body parts",1);
+        card({580,81,320,215},s.aim.wallCheck ? "Preferred body parts" : "Target body parts",1);
         card({244,310,320,162},"Aim settings",2);
         card({580,310,320,162},"Aim status",3);
         focus(1); label(258,129,"Activation key",foreground,125);
@@ -501,18 +568,18 @@ void Renderer::menu(const Settings& s, const MenuState& state, const std::string
         }
         slider(14,"Max distance / metres",s.maxDistance,0,1000);
     } else {
-        card({580,81,320,149},"Display distance",2); card({580,245,320,227},"Spotting colors",4);
-        const char* labels[] = {"Player boxes","Player names","Health bars","Distance labels","Show teammates","Body glow (F10)","Spotting colors"};
+        card({580,81,320,149},"Display distance",2); card({580,245,320,227},"Visibility colors",4);
+        const char* labels[] = {"Player boxes","Player names","Health bars","Distance labels","Show teammates","Body glow (F10)","Visibility colors"};
         const bool values[] = {s.boxes,s.names,s.health,s.distances,s.teammates,s.glow,s.spottingColors};
         for (int row = 1; row < VisualRowCount-1; ++row) check(row,labels[row-1],values[row-1]);
         slider(8,"Max distance / metres",s.maxDistance,0,1000); label(594,196,"0 = unlimited distance",muted,290,0.88f);
-        const char* descriptions[] = {"Spotted by you","Unspotted","Spotting unavailable"};
-        const Color dots[] = {{0.34f,0.71f,0.45f,1},{0.85f,0.54f,0.25f,1},{0.47f,0.47f,0.47f,1}};
+        const char* descriptions[] = {"Visible on screen","Behind cover","Scene depth unavailable"};
+        const Color dots[] = {{0.3f,0.92f,0.5f,1},{1.0f,0.28f,0.3f,1},{0.64f,0.68f,0.76f,1}};
         for (int row = 0; row < 3; ++row) {
             disc(598,300+static_cast<float>(row)*32,2.5f,dots[row]);
             label(616,290+static_cast<float>(row)*32,descriptions[row],foreground,270);
         }
-        label(594,392,"Network spotting can lag behind cover.",muted,292,0.85f);
+        label(594,392,"Checks exposed body parts against depth.",muted,292,0.85f);
         label(259,410,"F6  ESP     F7  teammates",muted,290,0.88f);
         label(259,431,"F8  names   F10  body glow",muted,290,0.88f);
     }
@@ -560,7 +627,23 @@ bool Renderer::flush(IDXGISwapChain* chain) {
         context_->VSSetShader(vertexShader_,nullptr,0); context_->PSSetShader(pixelShader_,nullptr,0);
         context_->GSSetShader(nullptr,nullptr,0); context_->HSSetShader(nullptr,nullptr,0); context_->DSSetShader(nullptr,nullptr,0);
         context_->PSSetShaderResources(0,1,&atlas_); context_->PSSetSamplers(0,1,&sampler_);
-        context_->Draw(static_cast<UINT>(batch_.size()),0);
+        std::size_t cursor = 0;
+        for (const auto& body : bodies_) {
+            if (body.firstVertex > cursor)
+                context_->Draw(static_cast<UINT>(body.firstVertex-cursor),static_cast<UINT>(cursor));
+            D3D11_MAPPED_SUBRESOURCE constants{};
+            if (SUCCEEDED(context_->Map(bodyConstants_,0,D3D11_MAP_WRITE_DISCARD,0,&constants))) {
+                std::memcpy(constants.pData,&body.surface,sizeof(body.surface));
+                context_->Unmap(bodyConstants_,0);
+                context_->PSSetConstantBuffers(0,1,&bodyConstants_);
+                context_->PSSetShader(bodyShader_,nullptr,0);
+                context_->Draw(6,static_cast<UINT>(body.firstVertex));
+                context_->PSSetShader(pixelShader_,nullptr,0);
+            }
+            cursor = body.firstVertex+6;
+        }
+        if (cursor < batch_.size())
+            context_->Draw(static_cast<UINT>(batch_.size()-cursor),static_cast<UINT>(cursor));
     }
     release(target);
     return true;

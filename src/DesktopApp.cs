@@ -90,7 +90,7 @@ namespace Cs2External
             visualLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 60));
             ThemeCard options = new ThemeCard("Visuals", "visuals") { Dock = DockStyle.Fill, Margin = new Padding(0, 0, 7, 0) };
             ThemeCard distanceCard = new ThemeCard("Display distance", "distance") { Dock = DockStyle.Fill, Margin = new Padding(7, 0, 0, 7) };
-            ThemeCard colorCard = new ThemeCard("Spotting colors", "visuals") { Dock = DockStyle.Fill, Margin = new Padding(7, 7, 0, 0) };
+            ThemeCard colorCard = new ThemeCard(internalMode ? "Visibility colors" : "Spotting colors", "visuals") { Dock = DockStyle.Fill, Margin = new Padding(7, 7, 0, 0) };
             visualLayout.Controls.Add(options, 0, 0); visualLayout.SetRowSpan(options, 2);
             visualLayout.Controls.Add(distanceCard, 1, 0); visualLayout.Controls.Add(colorCard, 1, 1);
             visualContent.Controls.Add(visualLayout);
@@ -101,7 +101,7 @@ namespace Cs2External
             distances = Toggle(options, "Distance labels", "VisualsDistances", 150);
             teammates = Toggle(options, "Show teammates", "VisualsTeammates", 185);
             glow = Toggle(options, "Body glow (F10)", "VisualsGlow", 220);
-            colors = Toggle(options, "Spotting colors", "VisualsColors", 255);
+            colors = Toggle(options, internalMode ? "Visibility colors" : "Spotting colors", "VisualsColors", 255);
             options.Controls.Add(GuiTheme.Label("F6  ESP     F7  teammates\nF8  names   F10  body glow", new Rectangle(15, 322, 290, 44), true));
             distanceCard.Controls.Add(GuiTheme.Label("Max distance / metres", new Rectangle(14, 45, 216, 24)));
             range = new ThemeNumber { Name = "VisualsRange", Bounds = new Rectangle(236, 49, 70, 22), Minimum = 0,
@@ -111,14 +111,17 @@ namespace Cs2External
             distanceCard.Controls.Add(new ThemeSlider(range) { Name = "VisualsRangeSlider", AccessibleName = "Max distance / metres",
                 Bounds = new Rectangle(12, 82, 296, 20), Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right });
             distanceCard.Controls.Add(GuiTheme.Label("0 = unlimited distance", new Rectangle(14, 111, 290, 24), true));
-            Color[] indicators = { Color.FromArgb(86, 182, 116), Color.FromArgb(218, 137, 64), Color.FromArgb(120, 120, 120) };
-            string[] descriptions = { "Spotted by you", "Unspotted", "Spotting unavailable" };
+            Color[] indicators = internalMode ? new Color[] { Color.FromArgb(77, 235, 128), Color.FromArgb(255, 71, 77), Color.FromArgb(163, 173, 194) } :
+                new Color[] { Color.FromArgb(86, 182, 116), Color.FromArgb(218, 137, 64), Color.FromArgb(120, 120, 120) };
+            string[] descriptions = internalMode ? new string[] { "Visible on screen", "Behind cover", "Scene depth unavailable" } :
+                new string[] { "Spotted by you", "Unspotted", "Spotting unavailable" };
             for (int i = 0; i < indicators.Length; i++)
             {
                 colorCard.Controls.Add(new Label { Text = "●", ForeColor = indicators[i], Bounds = new Rectangle(14, 46 + i * 32, 18, 24) });
                 colorCard.Controls.Add(GuiTheme.Label(descriptions[i], new Rectangle(36, 46 + i * 32, 265, 24)));
             }
-            colorCard.Controls.Add(GuiTheme.Label("Network spotting can lag behind cover.", new Rectangle(14, 145, 290, 29), true));
+            colorCard.Controls.Add(GuiTheme.Label(internalMode ? "Checks exposed body parts against depth." : "Network spotting can lag behind cover.",
+                new Rectangle(14, 145, 290, 29), true));
             ThemeButton refresh = Button("Reload offsets", "ReloadOffsets", delegate { reload(); });
             refresh.Bounds = new Rectangle(14, 184, 292, 29); refresh.Anchor = AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
             colorCard.Controls.Add(refresh);
