@@ -34,6 +34,8 @@ $espValues = [ordered]@{
     m_modelState = $espClasses.CSkeletonInstance.fields.m_modelState
     m_entitySpottedState = $espClasses.C_CSPlayerPawn.fields.m_entitySpottedState
     m_bSpottedByMask = $espClasses.EntitySpottedState_t.fields.m_bSpottedByMask
+    m_flFlashOverlayAlpha = $espClasses.C_CSPlayerPawnBase.fields.m_flFlashOverlayAlpha
+    m_flFlashScreenshotAlpha = $espClasses.C_CSPlayerPawnBase.fields.m_flFlashScreenshotAlpha
 }
 $espTimestamp = [string]$espInfo.timestamp
 $espBuild = [string]$espInfo.build_number

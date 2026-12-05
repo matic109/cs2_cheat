@@ -45,12 +45,14 @@ public:
     bool initialize(IDXGISwapChain* chain);
     void reset();
     void begin(float width, float height);
+    bool empty() const { return batch_.empty(); }
+    bool clear(IDXGISwapChain* chain);
     void rect(float x, float y, float width, float height, Color color);
     void line(Point a, Point b, float thickness, Color color);
     void text(float x, float y, const std::string& value, Color color, bool centre = false, float scale = 1);
     void frame(const Frame& frame, const Settings& settings);
     void menu(const Settings& settings, const MenuState& state, const std::string& status,
-        const std::string& aimStatus = "", const MenuPointer& pointer = {});
+        const std::string& aimStatus = "", const MenuPointer& pointer = {}, const std::string& streamerStatus = "");
     void aimGuide(const Settings& settings, const AimTarget* target);
     bool flush(IDXGISwapChain* chain);
 };

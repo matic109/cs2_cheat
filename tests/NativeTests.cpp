@@ -4,10 +4,13 @@
 #include "../internal/DllLoader.h"
 #include "../internal/Aim.h"
 #include "../internal/SceneDepth.h"
+#include "../internal/Visibility.h"
 #include "../internal/MenuInput.h"
+#include "../internal/StreamerOverlay.h"
 #include "MinHook.h"
 #include <dxgi1_2.h>
 #include <d3d11_1.h>
+#include <dwmapi.h>
 #include <stdexcept>
 
 namespace {
@@ -47,6 +50,7 @@ struct Fixture {
         offsets.name = 0x80; offsets.origin = 0x20; offsets.dormant = 0x2C; offsets.mins = 0x10; offsets.maxs = 0x20;
         offsets.modelState = 0x40; offsets.boneArray = 0x10; offsets.boneStride = 32;
         offsets.spotted = 0x50; offsets.spottedBy = 4; offsets.chunkOffset = 0x10; offsets.maxPlayers = 64;
+        offsets.flashOverlayAlpha = 0x60; offsets.flashScreenshotAlpha = 0x64;
         offsets.strides = {0x70,0x78}; offsets.joints = {7,6,4,1,9,10,11,13,14,15,17,18,19,20,21,22};
         client = allocate(512); list = allocate(256); controllers = allocate(stride*512);
         const auto pawns = allocate(stride*512);
@@ -79,8 +83,11 @@ void configuration(const std::wstring& root) {
     std::string error;
     check(cs2::loadOffsets(join(root,L"offsets.ini"),offsets,error),"Native offset configuration failed.");
     check(offsets.joints[0] == 7 && offsets.joints[3] == 1,"Native joint configuration did not match AnimGraph 2.");
+    check(offsets.flashOverlayAlpha && offsets.flashScreenshotAlpha,"Flash visibility offsets were not loaded.");
     const auto temp = join(root,L"build\\internal\\native-config-test.ini");
     cs2::Settings settings;
+    check(!settings.streamerMode,"Streamer mode must be opt-in for existing settings.");
+    settings.streamerMode = true;
     settings.glow = false; settings.spottingColors = false; settings.maxDistance = 250;
     settings.aim.enabled = true; settings.aim.wallCheck = false; settings.aim.teamCheck = false;
     settings.aim.toggle = true; settings.aim.drawFov = false; settings.aim.parts = 5;
@@ -88,6 +95,9 @@ void configuration(const std::wstring& root) {
     check(cs2::saveSettings(temp,settings),"Native settings save failed.");
     const auto loaded = cs2::loadSettings(temp);
     check(!loaded.glow && !loaded.spottingColors && loaded.maxDistance == 250,"Native settings did not round-trip.");
+    check(loaded.streamerMode,"Streamer mode did not persist through a settings save/load.");
+    settings.streamerMode = false;
+    check(cs2::saveSettings(temp,settings) && !cs2::loadSettings(temp).streamerMode,"Streamer mode did not persist when switched off.");
     check(loaded.aim.enabled && !loaded.aim.wallCheck && !loaded.aim.teamCheck && loaded.aim.toggle &&
         !loaded.aim.drawFov && loaded.aim.parts == 5 && loaded.aim.key == VK_XBUTTON1 && loaded.aim.fov == 230 &&
         loaded.aim.smoothing == 11,"Aim settings did not round-trip.");
@@ -96,8 +106,14 @@ void configuration(const std::wstring& root) {
     const char* malformedAim = "aim_enabled=True\naim_key=45\naim_fov_px=NaN\naim_smoothing=0\naim_parts=4294967295\naim_wall_check=wrong\n";
     std::fwrite(malformedAim,1,std::strlen(malformedAim),file); std::fclose(file);
     const auto fallback = cs2::loadSettings(temp);
+    check(!fallback.streamerMode,"Legacy settings unexpectedly enabled capture exclusion.");
     check(fallback.aim.enabled && fallback.aim.wallCheck && fallback.aim.key == VK_RBUTTON && fallback.aim.fov == 120 &&
         fallback.aim.smoothing == 8 && fallback.aim.parts == 1,"Malformed aim settings bypassed bounds or reserved keys.");
+    file = _wfopen(temp.c_str(),L"wb");
+    check(file != nullptr,"Malformed streamer fixture could not be created.");
+    const char* malformedStreamer = "streamer_mode=invalid\n";
+    std::fwrite(malformedStreamer,1,std::strlen(malformedStreamer),file); std::fclose(file);
+    check(!cs2::loadSettings(temp).streamerMode,"Malformed streamer setting did not use its off default.");
     file = _wfopen(temp.c_str(),L"wb");
     check(file != nullptr,"Test config file could not be recreated.");
     const char* invalid = "dwEntityList=1\ndwEntityList=2\n";
@@ -153,6 +169,13 @@ void memory() {
 INPUT capturedMouseInput{};
 unsigned mouseInputCalls{};
 bool acceptMouseInput{true};
+float fixtureSmokeDensity{}, smokeClearFromX{-INFINITY};
+unsigned smokeQueryCalls{};
+cs2::Vec3 smokeFrom{}, smokeTo{};
+float fixtureSmokeQuery(const cs2::Vec3& from, const cs2::Vec3& to, cs2::Vec3*) {
+    ++smokeQueryCalls; smokeFrom = from; smokeTo = to;
+    return to.x < smokeClearFromX ? 1.0f : fixtureSmokeDensity;
+}
 UINT WINAPI captureMouseInput(UINT count, LPINPUT inputs, int size) {
     ++mouseInputCalls;
     if (count != 1 || !inputs || size != static_cast<int>(sizeof(INPUT))) return 0;
@@ -161,7 +184,7 @@ UINT WINAPI captureMouseInput(UINT count, LPINPUT inputs, int size) {
 }
 void aiming() {
     cs2::Frame frame;
-    frame.team = 2; frame.localAlive = true;
+    frame.team = 2; frame.localAlive = true; frame.flash = cs2::FlashState::Clear;
     frame.matrix = {0.01f,0,0,0,0,0.01f,0,0,0,0,1,0,0,0,0,1};
     cs2::Player enemy;
     enemy.pawn = 1; enemy.team = 3; enemy.health = enemy.maxHealth = 100; enemy.hasPose = true; enemy.metres = 40;
@@ -173,6 +196,14 @@ void aiming() {
     settings.aim.enabled = true;
     auto targets = cs2::aimCandidates(frame,settings,640,480);
     check(targets.size() == 1 && targets[0].pawn == 1 && targets[0].joint == 0,"Head selection or teammate exclusion failed.");
+    for (const auto flash : {cs2::FlashState::Blinded,cs2::FlashState::Unknown}) {
+        frame.flash = flash;
+        for (const bool walls : {false,true}) {
+            settings.aim.wallCheck = walls;
+            check(cs2::aimTrackingCandidates(frame,settings,640,480).empty(),"Flash blindness or missing flash data produced aim candidates.");
+        }
+    }
+    frame.flash = cs2::FlashState::Clear;
     settings.aim.parts = 5;
     targets = cs2::aimCandidates(frame,settings,640,480);
     check(targets.size() == 2 && targets[0].joint == 2,"Nearest enabled body part was not selected.");
@@ -325,6 +356,15 @@ void aiming() {
     check(mouseInputCalls == 1 && capturedMouseInput.type == INPUT_MOUSE && capturedMouseInput.mi.dwFlags == MOUSEEVENTF_MOVE &&
         capturedMouseInput.mi.dx < 0 && capturedMouseInput.mi.dy < 0 && capturedMouseInput.mi.mouseData == 0,
         "Mouse input did not move toward the projected target without clicking.");
+    put(viewFixture.localPawn,viewFixture.offsets.flashOverlayAlpha,255.0f);
+    check(!assist(foreground) && mouseInputCalls == 1,"A flash starting after selection submitted mouse input.");
+    put(viewFixture.localPawn,viewFixture.offsets.flashOverlayAlpha,0.0f);
+    const cs2::VisibilityEffects effects(viewFrame,&fixtureSmokeQuery);
+    fixtureSmokeDensity = 1;
+    check(!viewGame.assist(viewFixture.client,viewFrame,viewTarget,inputMotion,640,480,8,1.0/60,
+        foreground,viewError,&captureMouseInput,&effects) && mouseInputCalls == 1,
+        "Smoke appearing after target selection submitted mouse input.");
+    fixtureSmokeDensity = 0;
     std::array<float,2> unchanged{};
     check(cs2::read(viewFixture.client,viewFixture.offsets.viewAngles,unchanged) && unchanged[0] == 0 && unchanged[1] == 0,
         "Mouse assistance changed view-angle memory.");
@@ -349,6 +389,111 @@ void aiming() {
     check(assist(foreground) && mouseInputCalls == 2,"A centered target emitted unnecessary mouse input.");
     check(!viewGame.assist(viewFixture.client,viewFrame,viewTarget,inputMotion,640,480,8,NAN,foreground,viewError,&captureMouseInput) &&
         mouseInputCalls == 2,"Invalid timing produced mouse input.");
+}
+void visibilityEffects() {
+    check(cs2::flashState(0,0) == cs2::FlashState::Clear && cs2::flashState(249,30) == cs2::FlashState::Clear,
+        "A faded or partial flash was treated as full blindness.");
+    check(cs2::flashState(255,0) == cs2::FlashState::Blinded && cs2::flashState(0,255) == cs2::FlashState::Blinded &&
+        cs2::flashState(250,250) == cs2::FlashState::Blinded,"Opaque flash layers did not stop vision.");
+    for (const float invalid : {-1.0f,256.0f,NAN,INFINITY})
+        check(cs2::flashState(invalid,0) == cs2::FlashState::Unknown && cs2::flashState(0,invalid) == cs2::FlashState::Unknown,
+            "Invalid flash alpha was treated as clear vision.");
+    Fixture fixture;
+    cs2::Game game; game.configure(fixture.offsets);
+    cs2::Frame frame;
+    std::string status;
+    for (const float alpha : {0.0f,255.0f,255.0f,180.0f,0.0f,255.0f,0.0f}) {
+        put(fixture.localPawn,fixture.offsets.flashScreenshotAlpha,alpha);
+        check(game.capture(fixture.client,frame,status) && frame.flash == cs2::flashState(0,alpha),
+            "Frame capture retained stale flash state or failed to recover after fading.");
+    }
+    auto missing = fixture.offsets; missing.flashOverlayAlpha = 0;
+    check(cs2::readFlashState(fixture.localPawn,missing) == cs2::FlashState::Unknown &&
+        cs2::readFlashState(1,fixture.offsets) == cs2::FlashState::Unknown,"Missing flash data silently disabled flash checking.");
+    frame.flash = cs2::FlashState::Clear;
+    frame.matrix = {0,-1,0,10,0,0,1,-64,0,0,0,1,1,0,0,-20};
+    const cs2::VisibilityEffects effects(frame,&fixtureSmokeQuery);
+    const cs2::Vec3 target{200,30,70};
+    fixtureSmokeDensity = 0; smokeClearFromX = -INFINITY;
+    check(effects.available() && effects.clear(target) && cs2::distance(smokeFrom,{20,10,64}) < 0.001f &&
+        cs2::distance(smokeTo,target) < 0.001f,"Smoke tracing did not use the camera-to-body segment.");
+    for (const float density : {0.0f,0.19f,0.2f,1.0f,0.0f}) {
+        fixtureSmokeDensity = density;
+        check(effects.point(target) == (density >= 0.2f ? cs2::Obscuration::Smoke : cs2::Obscuration::Clear),
+            "Live smoke density did not block or automatically restore vision.");
+    }
+    for (const float invalid : {-1.0f,1.1f,NAN,INFINITY}) {
+        fixtureSmokeDensity = invalid;
+        check(effects.point(target) == cs2::Obscuration::Unknown && !effects.clear(target),
+            "An invalid smoke result was accepted as visible.");
+    }
+    fixtureSmokeDensity = 0;
+    check(cs2::VisibilityEffects(frame,nullptr).point(target) == cs2::Obscuration::Unknown,
+        "A missing engine smoke query assumed clear visibility.");
+    frame.flash = cs2::FlashState::Blinded;
+    const auto before = smokeQueryCalls;
+    check(cs2::VisibilityEffects(frame,&fixtureSmokeQuery).point(target) == cs2::Obscuration::Flash &&
+        cs2::VisibilityEffects(frame,nullptr).point(target) == cs2::Obscuration::Flash && smokeQueryCalls == before,
+        "Full flash did not override smoke/depth availability for every target.");
+    frame.flash = cs2::FlashState::Clear; frame.matrix = {};
+    check(!cs2::VisibilityEffects(frame,&fixtureSmokeQuery).available(),"A missing camera allowed smoke checks with a guessed eye.");
+}
+void smokeQueryResolution() {
+    std::vector<std::uint8_t> image(16384);
+    const auto module = reinterpret_cast<std::uintptr_t>(image.data());
+    IMAGE_DOS_HEADER dos{}; dos.e_magic = IMAGE_DOS_SIGNATURE; dos.e_lfanew = 128;
+    put(module,0,dos);
+    IMAGE_NT_HEADERS64 pe{}; pe.Signature = IMAGE_NT_SIGNATURE;
+    pe.FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64; pe.FileHeader.NumberOfSections = 1;
+    pe.FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER64);
+    pe.OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC; pe.OptionalHeader.SizeOfImage = static_cast<DWORD>(image.size());
+    pe.OptionalHeader.NumberOfRvaAndSizes = IMAGE_NUMBEROF_DIRECTORY_ENTRIES;
+    pe.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION] = {0x3000,sizeof(RUNTIME_FUNCTION)};
+    put(module,128,pe);
+    IMAGE_SECTION_HEADER text{}; text.VirtualAddress = 0x1000; text.Misc.VirtualSize = 0x1000;
+    text.Characteristics = IMAGE_SCN_MEM_EXECUTE|IMAGE_SCN_MEM_READ;
+    const auto sectionOffset = static_cast<std::uint32_t>(128+sizeof(pe));
+    put(module,sectionOffset,text);
+    const std::uint8_t prefix[] = {0x48,0x8B,0xC4,0x55,0x53,0x56,0x41,0x55,0x41,0x57,0x48,0x8D,0x68,0xA8,
+        0x48,0x81,0xEC,0x30,0x01,0x00,0x00,0x0F,0x29,0x78,0xA8,0x0F,0x57,0xFF,0x44,0x0F,0x29,0x48,0x88,
+        0x49,0x8B,0xF0,0x4C,0x8B,0xEA,0x4C,0x8B,0xF9};
+    std::memcpy(image.data()+0x1000,prefix,sizeof(prefix));
+    image[0x1040] = 0x48; image[0x1041] = 0x8D; image[0x1042] = 0x0D;
+    put(module,0x1043,std::int32_t{0x2808-0x1047});
+    put(module,0x2800,module+0x2900);
+    put(module,0x2900,std::array<std::uint32_t,6>{1,0,0,0x2A00,0,0x2900});
+    const char type[] = ".?AV?$_Func_impl_no_alloc@V<lambda_1>@?1??GetSmokeDensityLOS@SmokeVolume@@AEAAMAEBVVectorWS@@0PEAV4@@Z@_NAEBV4@I@std@@";
+    std::memcpy(image.data()+0x2A10,type,sizeof(type));
+    RUNTIME_FUNCTION function{}; function.BeginAddress = 0x1000; function.EndAddress = 0x1080;
+    put(module,0x3000,function);
+    const auto expected = reinterpret_cast<cs2::SmokeDensityQuery>(module+0x1000);
+    check(cs2::resolveSmokeQuery(module) == expected,"Validated smoke LOS function did not resolve.");
+    image[0x2A10+50] = '!';
+    check(!cs2::resolveSmokeQuery(module),"A similar function with the wrong RTTI was callable as smoke LOS.");
+    std::memcpy(image.data()+0x2A10,type,sizeof(type));
+    function.BeginAddress = 0x1001; put(module,0x3000,function);
+    check(!cs2::resolveSmokeQuery(module),"A smoke signature inside another function was accepted.");
+    function.BeginAddress = 0x1000; put(module,0x3000,function);
+    text.Characteristics = IMAGE_SCN_MEM_READ; put(module,sectionOffset,text);
+    check(!cs2::resolveSmokeQuery(module),"A signature in non-executable memory was accepted.");
+    text.Characteristics = IMAGE_SCN_MEM_READ|IMAGE_SCN_MEM_EXECUTE; put(module,sectionOffset,text);
+    pe.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size = 2*sizeof(RUNTIME_FUNCTION); put(module,128,pe);
+    function.BeginAddress = 0x1100; function.EndAddress = 0x1180; put(module,0x3000+sizeof(function),function);
+    std::memcpy(image.data()+0x1100,image.data()+0x1000,0x80);
+    put(module,0x1143,std::int32_t{0x2808-0x1147});
+    check(!cs2::resolveSmokeQuery(module),"Ambiguous smoke query entries were accepted.");
+    check(!cs2::resolveSmokeQuery(1),"An invalid client image resolved a smoke query.");
+    std::array<wchar_t,32768> installedPath{};
+    const auto pathLength = GetEnvironmentVariableW(L"MATICTF_SMOKE_TEST_PATH",installedPath.data(),static_cast<DWORD>(installedPath.size()));
+    if (pathLength && pathLength < installedPath.size()) {
+        // Map the image for resolution only: do not initialize it or invoke game functions.
+        const HMODULE installed = LoadLibraryExW(installedPath.data(),nullptr,DONT_RESOLVE_DLL_REFERENCES);
+        check(installed != nullptr,"The installed client image could not be mapped for smoke-query validation.");
+        const auto query = cs2::resolveSmokeQuery(reinterpret_cast<std::uintptr_t>(installed));
+        FreeLibrary(installed);
+        check(query != nullptr,"The installed client smoke LOS query did not pass entry/boundary/RTTI validation.");
+        std::printf("PASS: installed client smoke query identified without executing game code.\n");
+    }
 }
 std::array<float,16> depthMatrix(bool reversed) {
     return {1,0,0,0,0,1,0,0,0,0,reversed ? -1.0f/99 : 100.0f/99,reversed ? 100.0f/99 : -100.0f/99,0,0,1,0};
@@ -382,8 +527,8 @@ void menuControls() {
     const auto full = cs2::MenuLayout::fit(1920,1080), compact = cs2::MenuLayout::fit(640,480);
     check(full.scale == 1 && compact.scale > 0 && compact.scale < 1,"Native menu did not fit the available screen.");
     check(cs2::MenuLayout::fit(NAN,480).scale == 0,"Invalid screen dimensions produced a menu layout.");
-    for (const bool aim : {true,false}) for (int row = 0; row < (aim ? cs2::AimRowCount : cs2::VisualRowCount); ++row) {
-        const auto bounds = cs2::MenuLayout::row(aim,row);
+    for (int page = 0; page < 3; ++page) for (int row = 0; row < cs2::MenuLayout::rowCount(page); ++row) {
+        const auto bounds = cs2::MenuLayout::row(page,row);
         check(bounds.width > 0 && bounds.height > 0 && bounds.x >= 244 && bounds.x+bounds.width <= cs2::MenuLayout::Width &&
             bounds.y >= 81 && bounds.y+bounds.height <= 472,"A native settings row escaped its menu card.");
     }
@@ -419,6 +564,23 @@ void menuControls() {
     check(menu.state().selected == cs2::VisualRowCount-1,"Keyboard row navigation did not wrap.");
     menu.key(settings,cs2::MenuKey::Right);
     check(settings.maxDistance == 25,"Keyboard distance changes lost their original step.");
+    const auto beforeStreamer = settings;
+    menu.key(settings,cs2::MenuKey::Tab);
+    check(menu.state().page() == 2 && menu.state().selected == 0,"Tab did not reach the Streamer page.");
+    check(menu.key(settings,cs2::MenuKey::Enter).changed && settings.streamerMode,"Streamer master toggle did not respond to the keyboard.");
+    menu.key(settings,cs2::MenuKey::Up); menu.key(settings,cs2::MenuKey::Down);
+    check(menu.state().selected == 0,"Streamer keyboard navigation escaped its single setting.");
+    check(click(cs2::MenuLayout::row(2,0),compact).changed && !settings.streamerMode,"Streamer master toggle did not respond to a scaled mouse click.");
+    check(settings.enabled == beforeStreamer.enabled && settings.boxes == beforeStreamer.boxes && settings.glow == beforeStreamer.glow &&
+        settings.aim.enabled == beforeStreamer.aim.enabled && settings.aim.parts == beforeStreamer.aim.parts &&
+        settings.aim.fov == beforeStreamer.aim.fov && settings.maxDistance == beforeStreamer.maxDistance,
+        "Streamer mode changed existing local visual or aim settings.");
+    menu.key(settings,cs2::MenuKey::Tab);
+    check(menu.state().page() == 0,"Tab did not wrap from Streamer back to Aim helper.");
+    check(!click(cs2::MenuLayout::navigation(2),compact).changed && menu.state().page() == 2,"Streamer sidebar navigation changed a setting.");
+    check(!click({258,161,292,30},compact).changed && !settings.streamerMode,"Streamer description text changed an unrelated setting.");
+    check(cs2::MenuLayout::rowCount(-1) == 0 && cs2::MenuLayout::rowCount(3) == 0 &&
+        cs2::MenuLayout::row(2,1).width == 0,"Invalid Streamer page/row coordinates were accepted.");
     check(click(cs2::MenuLayout::action(0),full).reload && click(cs2::MenuLayout::action(1),full).unload,
         "Native reload and unload buttons did not return their actions.");
     click(cs2::MenuLayout::action(2),full);
@@ -783,7 +945,7 @@ void partialCoverReading(Host& host) {
         cs2::Point projected;
         check(cs2::project(exposed.world,matrix,640,480,projected) && std::abs(projected.x-exposed.screen.x) < 0.01f &&
             std::abs(projected.y-exposed.screen.y) < 0.01f,"Resolved aim world and screen points disagree.");
-        cs2::Frame frame; frame.matrix = matrix; frame.team = 2; frame.localAlive = true;
+        cs2::Frame frame; frame.matrix = matrix; frame.team = 2; frame.localAlive = true; frame.flash = cs2::FlashState::Clear;
         cs2::Player player; player.pawn = 1; player.team = 3; player.health = player.maxHealth = 100;
         player.metres = 10; player.hasPose = true; player.pose.fill({0,-12,40}); player.pose[0] = head.world;
         frame.players.push_back(player);
@@ -814,6 +976,58 @@ void partialCoverReading(Host& host) {
         depth.classify(frame,settings);
         check(frame.players[0].visibility == cs2::Visibility::Visible,
             "ESP visibility incorrectly depended on aim body selection or activation.");
+        const cs2::VisibilityEffects effects(frame,&fixtureSmokeQuery);
+        const auto smokeResolve = [&](cs2::AimTarget& candidate) {
+            cs2::AimTarget point;
+            if (!depth.findTrackable(candidate,point,&effects) || point.score > settings.aim.fov*settings.aim.fov) return false;
+            candidate = point; return true;
+        };
+        const auto clear = [&](const cs2::AimTarget& candidate) { return effects.clear(candidate.world); };
+        for (const float smoke : {0.0f,1.0f,1.0f,0.0f}) {
+            fixtureSmokeDensity = smoke;
+            depth.classify(frame,settings,&effects);
+            const auto tracking = cs2::chooseTrackingTarget(cs2::aimTrackingCandidates(frame,settings,640,480),true,
+                depth.available(),smokeResolve,selected,clear);
+            check(smoke ? frame.players[0].visibility == cs2::Visibility::Occluded &&
+                frame.players[0].obscuration == cs2::Obscuration::Smoke && tracking == cs2::AimTracking::None && selected.pawn == 0 :
+                frame.players[0].visibility == cs2::Visibility::Visible && frame.players[0].obscuration == cs2::Obscuration::Clear &&
+                tracking == cs2::AimTracking::Visible,"Smoke transitions disagreed between ESP and target selection.");
+            check(cs2::chooseTrackingTarget({head},false,false,{},selected,clear) ==
+                (smoke ? cs2::AimTracking::None : cs2::AimTracking::Direct),"Disabling Wall check bypassed smoke filtering.");
+        }
+        depth.finish();
+        for (unsigned y = 228; y < 252; ++y) for (unsigned x = 340; x < 360; ++x) pixels[y*640+x] = sampleAt(60);
+        const D3D11_SUBRESOURCE_DATA clearEdgeData{pixels.data(),640*sizeof(float),0};
+        ID3D11Texture2D* clearEdge{};
+        check(SUCCEEDED(host.device->CreateTexture2D(&desc,&clearEdgeData,&clearEdge)),"Smoke-free body edge fixture failed.");
+        host.context->CopyResource(texture,clearEdge); cs2::release(clearEdge); depth.observe(host.context,view);
+        check(depth.snapshot(host.context,matrix),"Smoke-free body edge snapshot failed.");
+        smokeClearFromX = 4.1f;
+        check(depth.findTrackable(head,exposed,&effects) && exposed.world.x >= 4.1f,
+            "Smoke on the nearest exposed point hid a farther clear edge of the same body part.");
+        depth.classify(frame,settings,&effects);
+        check(frame.players[0].visibility == cs2::Visibility::Visible,"An exposed smoke-free body edge did not keep ESP visible.");
+        smokeClearFromX = -INFINITY; fixtureSmokeDensity = 1;
+        settings.aim.fov = 10; settings.aim.enabled = false; settings.aim.parts = 0;
+        depth.classify(frame,settings,&effects);
+        check(frame.players[0].visibility == cs2::Visibility::Occluded && frame.players[0].obscuration == cs2::Obscuration::Smoke,
+            "ESP smoke checking depended on aim radius, activation or selected parts.");
+        settings.aim.fov = 120; settings.aim.enabled = true; settings.aim.parts = 4; fixtureSmokeDensity = 0;
+        frame.flash = cs2::FlashState::Blinded;
+        const cs2::VisibilityEffects flashed(frame,nullptr);
+        auto outside = frame.players[0]; outside.hasPose = false; outside.pawn = 2;
+        frame.players.push_back(outside);
+        cs2::SceneDepth missingDepth; missingDepth.classify(frame,settings,&flashed);
+        check(frame.players[0].obscuration == cs2::Obscuration::Flash && frame.players[1].obscuration == cs2::Obscuration::Flash &&
+            frame.players[0].visibility == cs2::Visibility::Occluded && frame.players[1].visibility == cs2::Visibility::Occluded &&
+            cs2::aimTrackingCandidates(frame,settings,640,480).empty(),"Full flash failed without depth, pose or a smoke query.");
+        frame.players.pop_back(); frame.flash = cs2::FlashState::Clear;
+        const cs2::VisibilityEffects noSmokeData(frame,nullptr);
+        depth.classify(frame,settings,&noSmokeData);
+        check(frame.players[0].visibility == cs2::Visibility::Unknown && frame.players[0].obscuration == cs2::Obscuration::Unknown,
+            "Missing smoke data guessed that an enemy was visible.");
+        depth.classify(frame,settings,&effects);
+        check(frame.players[0].visibility == cs2::Visibility::Visible,"Fading flash failed to restore normal ESP visibility.");
         settings.aim.parts = 5;
         check(cs2::chooseAimTarget(cs2::aimCandidates(frame,settings,640,480),true,resolve,selected) && selected.joint == 0,
             "Multiple body selections did not skip the covered chest.");
@@ -903,7 +1117,7 @@ void partialPlayerTracking(Host& host) {
             modern->ClearView(view,color,&area,1);
         };
         for (const cs2::Point direction : {cs2::Point{12,0},{-12,0},{0,12},{0,-12},{12,12},{12,-12},{-12,12},{-12,-12}}) {
-            cs2::Frame frame; frame.matrix = matrix; frame.localAlive = true; frame.localPawn = fixture.localPawn;
+            cs2::Frame frame; frame.matrix = matrix; frame.localAlive = true; frame.localPawn = fixture.localPawn; frame.flash = cs2::FlashState::Clear;
             cs2::AimTarget target{{},{direction.x,direction.y,40},fixture.enemyPawn,0,0};
             check(cs2::project(target.world,matrix,640,480,target.screen),"Crosshair-path target projection failed.");
             const float dx = target.screen.x-320, dy = target.screen.y-240;
@@ -1202,6 +1416,20 @@ void rendering(Host& host, const std::wstring& root) {
         host.context->Unmap(staging,0);
     }
     glowSettings.spottingColors = false;
+    for (const auto obscuration : {cs2::Obscuration::Smoke,cs2::Obscuration::Flash}) for (const bool colors : {false,true}) {
+        glowSettings.spottingColors = colors;
+        visibleFrame.players[0].visibility = cs2::Visibility::Visible;
+        visibleFrame.players[0].obscuration = obscuration;
+        host.context->ClearRenderTargetView(target,black);
+        renderer.begin(640,480); renderer.frame(visibleFrame,glowSettings);
+        check(renderer.flush(host.chain),"Obscured enemy glow did not draw.");
+        host.context->CopyResource(staging,buffer);
+        check(SUCCEEDED(host.context->Map(staging,0,D3D11_MAP_READ,0,&mapped)),"Obscured enemy glow readback failed.");
+        const auto* centre = static_cast<const std::uint8_t*>(mapped.pData)+82*mapped.RowPitch+320*4;
+        check(centre[0] > centre[1]*2 && centre[0] > centre[2]*2,"Smoke/flash failed to force red enemy outlines.");
+        host.context->Unmap(staging,0);
+    }
+    visibleFrame.players[0].obscuration = cs2::Obscuration::Clear; glowSettings.spottingColors = false;
     for (const auto visibility : {cs2::Visibility::Visible,cs2::Visibility::Occluded}) {
         visibleFrame.players[0].visibility = visibility;
         host.context->ClearRenderTargetView(target,black);
@@ -1266,11 +1494,11 @@ void menuPreview(Host& host, const std::wstring& root) {
     description.Usage = D3D11_USAGE_STAGING; description.BindFlags = 0; description.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     ID3D11Texture2D* staging{};
     check(SUCCEEDED(host.device->CreateTexture2D(&description,nullptr,&staging)),"Native preview readback failed.");
-    cs2::Settings settings; settings.aim.enabled = true;
-    for (const bool aim : {true,false}) {
+    cs2::Settings settings; settings.aim.enabled = settings.streamerMode = true;
+    for (int page = 0; page < 3; ++page) {
         const FLOAT clear[] = {0.11f,0.13f,0.14f,1}; host.context->ClearRenderTargetView(target,clear);
-        cs2::MenuState state; state.aimPage = aim;
-        renderer.begin(960,640); renderer.menu(settings,state,"Matictf / local fixture","Aim paused / close the menu.");
+        cs2::MenuState state; state.page(page);
+        renderer.begin(960,640); renderer.menu(settings,state,"Matictf / local fixture","Aim paused / close the menu.",{},"Active / Windows capture exclusion");
         check(renderer.flush(host.chain),"Native menu preview did not draw into the backbuffer.");
         host.context->CopyResource(staging,buffer);
         D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -1281,7 +1509,8 @@ void menuPreview(Host& host, const std::wstring& root) {
         check(sample[0] > 220 && sample[1] < 75,"Native menu did not draw its active red switch into the game frame.");
         const auto* bottom = static_cast<const std::uint8_t*>(mapped.pData)+639*mapped.RowPitch+400*4;
         check(bottom[0] < 50 && bottom[1] < 50 && bottom[2] < 50,"Native menu added a screen-wide bottom watermark.");
-        const auto path = join(root,aim ? L"build\\internal\\native-aim-preview.bmp" : L"build\\internal\\native-visuals-preview.bmp");
+        const auto path = join(root,page == 0 ? L"build\\internal\\native-aim-preview.bmp" :
+            page == 1 ? L"build\\internal\\native-visuals-preview.bmp" : L"build\\internal\\native-streamer-preview.bmp");
         FILE* file = _wfopen(path.c_str(),L"wb");
         check(file != nullptr,"Native menu preview file could not be opened.");
         BITMAPFILEHEADER header{}; header.bfType = 0x4D42; header.bfOffBits = sizeof(header)+sizeof(BITMAPINFOHEADER);
@@ -1300,10 +1529,223 @@ void menuPreview(Host& host, const std::wstring& root) {
     cs2::release(staging); cs2::release(target); cs2::release(buffer); renderer.reset();
     check(SUCCEEDED(host.chain->ResizeBuffers(0,640,480,DXGI_FORMAT_UNKNOWN,0)),"Preview retained backbuffer resources.");
 }
+BOOL CALLBACK findStreamerWindow(HWND window, LPARAM data) {
+    DWORD pid{}; GetWindowThreadProcessId(window,&pid);
+    if (pid != GetCurrentProcessId()) return TRUE;
+    std::array<wchar_t,96> name{};
+    if (GetClassNameW(window,name.data(),static_cast<int>(name.size())) &&
+        std::wstring(name.data()).find(L"CS2Internal.StreamerOverlay.") == 0) {
+        *reinterpret_cast<HWND*>(data) = window; return FALSE;
+    }
+    return TRUE;
+}
+HWND streamerWindow() {
+    HWND result{}; EnumWindows(&findStreamerWindow,reinterpret_cast<LPARAM>(&result)); return result;
+}
+DWORD WINAPI resetStreamer(void* data) { static_cast<cs2::StreamerOverlay*>(data)->reset(); return 0; }
+COLORREF desktopPixel(POINT point) {
+    HDC desktop = GetDC(nullptr);
+    HDC capture = desktop ? CreateCompatibleDC(desktop) : nullptr;
+    HBITMAP bitmap = capture ? CreateCompatibleBitmap(desktop,1,1) : nullptr;
+    COLORREF pixel = CLR_INVALID;
+    if (bitmap) {
+        const auto previous = SelectObject(capture,bitmap);
+        if (BitBlt(capture,0,0,1,1,desktop,point.x,point.y,SRCCOPY|CAPTUREBLT)) pixel = GetPixel(capture,0,0);
+        SelectObject(capture,previous); DeleteObject(bitmap);
+    }
+    if (capture) DeleteDC(capture);
+    if (desktop) ReleaseDC(nullptr,desktop);
+    return pixel;
+}
+bool samePixel(COLORREF actual, COLORREF expected) {
+    return actual != CLR_INVALID && std::abs(static_cast<int>(GetRValue(actual))-GetRValue(expected)) <= 4 &&
+        std::abs(static_cast<int>(GetGValue(actual))-GetGValue(expected)) <= 4 &&
+        std::abs(static_cast<int>(GetBValue(actual))-GetBValue(expected)) <= 4;
+}
+void streamerOverlay(Host& host) {
+    cs2::StreamerOverlay overlay;
+    const bool started = overlay.begin(host.chain,host.window,640,480,false);
+    if (!started) std::fprintf(stderr,"Streamer fixture: %s\n",overlay.error().c_str());
+    check(started,"Excluded composition overlay could not initialize in the native test host.");
+    HWND window = streamerWindow();
+    DWORD affinity{};
+    check(window && GetWindowDisplayAffinity(window,&affinity) && affinity == 0x11,
+        "Streamer overlay did not receive WDA_EXCLUDEFROMCAPTURE.");
+    const auto style = GetWindowLongPtrW(window,GWL_EXSTYLE);
+    check((style&WS_EX_LAYERED) && (style&WS_EX_TRANSPARENT) && (style&WS_EX_NOACTIVATE) && (style&WS_EX_TOOLWINDOW),
+        "Streamer overlay could intercept gameplay input or appear in the taskbar.");
+    check(GetWindowThreadProcessId(window,nullptr) != GetCurrentThreadId(),"Streamer window has no dedicated lifetime thread.");
+    check(!IsWindowVisible(window),"Background streamer overlay leaked over another application.");
+    check(overlay.renderer().empty() && overlay.present(),"An empty Streamer frame could not present transparently.");
+    ID3D11Texture2D* buffer{};
+    ID3D11RenderTargetView* target{};
+    ID3D11Texture2D* staging{};
+    check(SUCCEEDED(host.chain->GetBuffer(0,__uuidof(ID3D11Texture2D),reinterpret_cast<void**>(&buffer))) &&
+        SUCCEEDED(host.device->CreateRenderTargetView(buffer,nullptr,&target)),"Streamer game-buffer fixture failed.");
+    D3D11_TEXTURE2D_DESC desc{}; buffer->GetDesc(&desc);
+    desc.Usage = D3D11_USAGE_STAGING; desc.BindFlags = 0; desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    check(SUCCEEDED(host.device->CreateTexture2D(&desc,nullptr,&staging)),"Streamer readback fixture failed.");
+    const FLOAT black[] = {0,0,0,1}; host.context->ClearRenderTargetView(target,black);
+    const auto litPixels = [&]() {
+        host.context->CopyResource(staging,buffer);
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        check(SUCCEEDED(host.context->Map(staging,0,D3D11_MAP_READ,0,&mapped)),"Streamer game-buffer readback failed.");
+        unsigned lit{};
+        for (unsigned y = 0; y < desc.Height; ++y) {
+            const auto* row = static_cast<const std::uint8_t*>(mapped.pData)+y*mapped.RowPitch;
+            for (unsigned x = 0; x < desc.Width; ++x) if (row[x*4] || row[x*4+1] || row[x*4+2]) ++lit;
+        }
+        host.context->Unmap(staging,0); return lit;
+    };
+    check(litPixels() == 0,"Streamer source-buffer baseline was not clear.");
+    Fixture fixture(0x70,1);
+    cs2::Game game; game.configure(fixture.offsets);
+    cs2::Frame frame; std::string status;
+    check(game.capture(fixture.client,frame,status),"Streamer player fixture failed.");
+    cs2::Settings settings; settings.streamerMode = settings.aim.enabled = true;
+    check(overlay.begin(host.chain,host.window,640,480,false),"Streamer second frame failed.");
+    overlay.renderer().frame(frame,settings);
+    const cs2::AimTarget aimTarget{{340,220},{},1,0,0};
+    overlay.renderer().aimGuide(settings,&aimTarget);
+    check(!overlay.renderer().empty() && overlay.present(),"Streamer visual commands did not render into the excluded surface.");
+    check(litPixels() == 0,"ESP, body glow, boxes or aim preview contaminated the game capture buffer.");
+    check(overlay.renderer().flush(host.chain) && litPixels() > 1000,
+        "Streamer mode disabled local visual drawing or its presentation-failure fallback.");
+    if (focusTestWindow(host.window)) {
+        struct PhysicalPixels {
+            DPI_AWARENESS_CONTEXT previous{SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)};
+            ~PhysicalPixels() { if (previous) SetThreadDpiAwarenessContext(previous); }
+        } physical;
+        // A running fullscreen application can otherwise cover the fixture despite its focus.
+        check(SetWindowPos(host.window,HWND_TOPMOST,0,0,0,0,SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE) != FALSE,
+            "Streamer test host could not stay above other topmost applications.");
+        host.pump();
+        const FLOAT background[] = {0.06f,0.15f,0.23f,1};
+        const COLORREF backgroundPixel = RGB(15,38,59), redPixel = RGB(255,0,0);
+        host.context->ClearRenderTargetView(target,background); host.chain->Present(0,0);
+        check(overlay.begin(host.chain,host.window,640,480,true),"Foreground Streamer frame failed.");
+        overlay.renderer().rect(100,100,100,100,{1,0,0,1});
+        check(overlay.present(),"Foreground Streamer fixture did not present.");
+        check(IsWindowVisible(window) && (GetWindowLongPtrW(window,GWL_EXSTYLE)&WS_EX_TOPMOST),
+            "Streamer presentation returned before its window was visible and topmost.");
+        RECT client{}, position{}; POINT origin{};
+        check(GetClientRect(host.window,&client) && ClientToScreen(host.window,&origin) && GetWindowRect(window,&position),
+            "Streamer desktop bounds could not be measured.");
+        const RECT expected{origin.x,origin.y,origin.x+client.right-client.left,origin.y+client.bottom-client.top};
+        check(EqualRect(&expected,&position),"Streamer overlay did not cover the physical game client rectangle.");
+        const POINT sample{origin.x+(client.right-client.left)*150/640,origin.y+(client.bottom-client.top)*150/480};
+        const POINT outside{origin.x+(client.right-client.left)*30/640,origin.y+(client.bottom-client.top)*30/480};
+        const auto captureUntil = [&](POINT point, COLORREF expectedPixel) {
+            COLORREF pixel = CLR_INVALID;
+            const auto deadline = GetTickCount64()+1000;
+            do {
+                host.pump();
+                check(overlay.renderer().flush(overlay.surface()) && SUCCEEDED(overlay.surface()->Present(0,0)),
+                    "Streamer desktop fixture could not refresh its surface.");
+                DwmFlush(); pixel = desktopPixel(point);
+                if (samePixel(pixel,expectedPixel)) break;
+                Sleep(10);
+            } while (GetTickCount64() < deadline);
+            if (!samePixel(pixel,expectedPixel)) std::fprintf(stderr,"Streamer desktop pixel: actual=0x%08lx expected=0x%08lx at %ld,%ld\n",
+                pixel,expectedPixel,point.x,point.y);
+            return pixel;
+        };
+        check(samePixel(captureUntil(sample,backgroundPixel),backgroundPixel),
+            "Windows desktop capture included the excluded Streamer rectangle.");
+        // Unprotect only this isolated test rectangle to inspect the actual local composition.
+        check(SetWindowDisplayAffinity(window,0) != FALSE,"Local-composition fixture could not be made readable.");
+        check(overlay.renderer().flush(overlay.surface()),"Local-composition fixture drawing failed.");
+        ID3D11Texture2D* overlayBuffer{};
+        check(SUCCEEDED(overlay.surface()->GetBuffer(0,__uuidof(ID3D11Texture2D),reinterpret_cast<void**>(&overlayBuffer))),"Streamer surface readback failed.");
+        host.context->CopyResource(staging,overlayBuffer);
+        D3D11_MAPPED_SUBRESOURCE overlayMapped{};
+        check(SUCCEEDED(host.context->Map(staging,0,D3D11_MAP_READ,0,&overlayMapped)),"Streamer surface pixel mapping failed.");
+        const auto* localPixel = static_cast<const std::uint8_t*>(overlayMapped.pData)+150*overlayMapped.RowPitch+150*4;
+        check(localPixel[0] > 200 && localPixel[1] < 40 && localPixel[3] > 200,"Streamer surface has no opaque local pixel.");
+        host.context->Unmap(staging,0); cs2::release(overlayBuffer);
+        const auto localDesktopPixel = captureUntil(sample,redPixel);
+        const bool verifiedDesktop = GetForegroundWindow() == host.window;
+        if (verifiedDesktop) {
+            check(IsWindowVisible(window) && samePixel(localDesktopPixel,redPixel),
+                "Streamer composition was not visible on the local desktop.");
+            check(samePixel(captureUntil(outside,backgroundPixel),backgroundPixel),
+                "Streamer composition replaced its transparent background with an opaque surface.");
+            check(GetAncestor(WindowFromPoint(sample),GA_ROOT) == host.window,
+                "Streamer composition intercepted mouse hit testing.");
+        } else std::printf("SKIP: foreground Streamer composition pixels; focus changed during capture.\n");
+        check(SetWindowDisplayAffinity(window,0x11) != FALSE,"Streamer fixture could not restore capture exclusion.");
+        check(samePixel(captureUntil(sample,backgroundPixel),backgroundPixel),
+            "Streamer capture exclusion did not recover after the visibility fixture.");
+        if (focusTestWindow(host.window)) {
+            check(SetWindowPos(host.window,nullptr,60,70,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE) != FALSE &&
+                overlay.begin(host.chain,host.window,640,480,true) && overlay.present(),"Streamer overlay failed to follow a moved game window.");
+            GetClientRect(host.window,&client); origin = {}; ClientToScreen(host.window,&origin);
+            const RECT moved{origin.x,origin.y,origin.x+client.right-client.left,origin.y+client.bottom-client.top};
+            if (GetForegroundWindow() == host.window)
+                check(GetWindowRect(window,&position) && EqualRect(&moved,&position),"Streamer overlay retained the old game-window position.");
+            else std::puts("SKIP: Streamer window movement; focus changed during placement.");
+        } else std::puts("SKIP: Streamer window movement; foreground focus unavailable.");
+        ShowWindow(host.window,SW_HIDE);
+        const auto hideDeadline = GetTickCount64()+1000;
+        while (IsWindowVisible(window) && GetTickCount64() < hideDeadline) { host.pump(); Sleep(10); }
+        check(!IsWindowVisible(window),"Streamer overlay stayed visible after the game stopped presenting.");
+        SetWindowPos(host.window,HWND_NOTOPMOST,20,20,0,0,SWP_NOSIZE|SWP_NOACTIVATE);
+        if (verifiedDesktop)
+            std::puts("PASS: Streamer desktop visibility, transparency, capture exclusion, click-through, window movement and automatic hiding.");
+    } else std::printf("SKIP: foreground Streamer composition pixels; foreground focus unavailable.\n");
+    check(overlay.begin(host.chain,host.window,800,600,false) && overlay.present(),"Streamer surface failed after a resolution change.");
+    check(SetWindowDisplayAffinity(window,0) != FALSE,"Streamer exclusion-loss fixture failed.");
+    check(!overlay.begin(host.chain,host.window,800,600,false) && !overlay.error().empty(),
+        "Streamer mode silently accepted lost capture exclusion.");
+    HANDLE cleanup = CreateThread(nullptr,0,&resetStreamer,&overlay,0,nullptr);
+    check(cleanup && WaitForSingleObject(cleanup,5000) == WAIT_OBJECT_0,"Streamer cross-thread cleanup did not finish.");
+    CloseHandle(cleanup);
+    check(!IsWindow(window) && !streamerWindow(),"Streamer shutdown left its window/procedure alive.");
+    check(overlay.begin(host.chain,host.window,640,480,false) && overlay.present(),"Streamer mode could not be reenabled after cleanup.");
+    overlay.reset();
+    check(!streamerWindow(),"Disabling Streamer mode left a stale overlay window.");
+    check(!overlay.begin(host.chain,nullptr,640,480,false) && !overlay.error().empty(),"Streamer mode accepted a missing game window.");
+    overlay.reset();
+    cs2::release(staging); cs2::release(target); cs2::release(buffer);
+}
 std::wstring eventName(const wchar_t* kind) {
     return L"Local\\CS2Internal.Olivia."+std::wstring(kind)+L"."+std::to_wstring(GetCurrentProcessId());
 }
-void lifecycle(Host& host, const std::wstring& runtimeDirectory) {
+std::array<unsigned,2> desktopHudPixels(HWND window) {
+    struct PhysicalPixels {
+        DPI_AWARENESS_CONTEXT previous{SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)};
+        ~PhysicalPixels() { if (previous) SetThreadDpiAwarenessContext(previous); }
+    } physical;
+    RECT client{}; POINT origin{};
+    check(GetClientRect(window,&client) && ClientToScreen(window,&origin),"HUD desktop bounds unavailable.");
+    const int width = (client.right-client.left)*500/640, height = (client.bottom-client.top)*54/480;
+    const int split = (client.bottom-client.top)*31/480;
+    check(width > 0 && height > split && split > 0,"HUD desktop bounds were empty.");
+    HDC screen = GetDC(nullptr), capture = screen ? CreateCompatibleDC(screen) : nullptr;
+    BITMAPINFO info{}; info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER); info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height; info.bmiHeader.biPlanes = 1; info.bmiHeader.biBitCount = 32;
+    void* pixels{};
+    HBITMAP image = capture ? CreateDIBSection(capture,&info,DIB_RGB_COLORS,&pixels,nullptr,0) : nullptr;
+    bool copied = false;
+    std::array<unsigned,2> lit{};
+    if (image && pixels) {
+        const auto previous = SelectObject(capture,image);
+        copied = BitBlt(capture,0,0,width,height,screen,origin.x,origin.y,SRCCOPY|CAPTUREBLT) != FALSE;
+        GdiFlush();
+        const auto* data = static_cast<const std::uint8_t*>(pixels);
+        if (copied) for (int y = 0; y < height; ++y) for (int x = 0; x < width; ++x) {
+            const auto* sample = data+(static_cast<std::size_t>(y)*static_cast<std::size_t>(width)+x)*4;
+            if (sample[0] > 40 || sample[1] > 40 || sample[2] > 40) ++lit[y < split ? 0 : 1];
+        }
+        SelectObject(capture,previous);
+    }
+    if (image) DeleteObject(image);
+    if (capture) DeleteDC(capture);
+    if (screen) ReleaseDC(nullptr,screen);
+    check(copied,"HUD desktop pixels could not be captured.");
+    return lit;
+}
+void lifecycle(Host& host, const std::wstring& runtimeDirectory, bool verifyStreamerHud = false) {
     const auto dll = join(runtimeDirectory,L"CS2Internal.dll");
     HANDLE ready = CreateEventW(nullptr,TRUE,FALSE,eventName(L"Ready").c_str());
     HANDLE failed = CreateEventW(nullptr,TRUE,FALSE,eventName(L"Failed").c_str());
@@ -1373,6 +1815,81 @@ void lifecycle(Host& host, const std::wstring& runtimeDirectory) {
     CloseHandle(map);
     HANDLE rendered = OpenEventW(SYNCHRONIZE,FALSE,eventName(L"Frame").c_str());
     check(rendered && WaitForSingleObject(rendered,1000) == WAIT_OBJECT_0,"The hooked Present callback did not draw an internal frame.");
+    if (verifyStreamerHud) {
+        check(focusTestWindow(host.window) && SetWindowPos(host.window,HWND_TOPMOST,24,24,0,0,
+            SWP_NOSIZE|SWP_NOACTIVATE),"Streamer HUD fixture could not obtain foreground focus.");
+        host.pump(); host.chain->Present(0,0);
+        const auto hide = cs2::MenuLayout::action(2);
+        const auto point = cs2::MenuLayout::fit(640,480).screen({hide.x+hide.width*0.5f,hide.y+hide.height*0.5f});
+        RECT clickClient{};
+        check(GetClientRect(host.window,&clickClient) != FALSE,"HUD menu client bounds unavailable.");
+        const LPARAM click = MAKELPARAM(static_cast<int>(point.x*static_cast<float>(clickClient.right)/640),
+            static_cast<int>(point.y*static_cast<float>(clickClient.bottom)/480));
+        SendMessageW(host.window,WM_MOUSEMOVE,0,click);
+        SendMessageW(host.window,WM_LBUTTONUP,0,click);
+        SendMessageW(host.window,WM_LBUTTONDOWN,MK_LBUTTON,click);
+        SendMessageW(host.window,WM_LBUTTONUP,0,click);
+        ID3D11Texture2D* buffer{}, *staging{}; ID3D11RenderTargetView* target{};
+        check(SUCCEEDED(host.chain->GetBuffer(0,__uuidof(ID3D11Texture2D),reinterpret_cast<void**>(&buffer))) &&
+            SUCCEEDED(host.device->CreateRenderTargetView(buffer,nullptr,&target)),"HUD game-buffer fixture failed.");
+        D3D11_TEXTURE2D_DESC desc{}; buffer->GetDesc(&desc);
+        desc.Usage = D3D11_USAGE_STAGING; desc.BindFlags = 0; desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        check(SUCCEEDED(host.device->CreateTexture2D(&desc,nullptr,&staging)),"HUD readback fixture failed.");
+        const FLOAT black[] = {0,0,0,1};
+        const auto draw = [&]() {
+            host.context->ClearRenderTargetView(target,black);
+            check(SUCCEEDED(host.chain->Present(0,0)),"Hooked HUD presentation failed.");
+            host.pump();
+        };
+        const auto gameHudPixels = [&]() {
+            host.context->CopyResource(staging,buffer);
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            check(SUCCEEDED(host.context->Map(staging,0,D3D11_MAP_READ,0,&mapped)),"HUD game-buffer readback failed.");
+            std::array<unsigned,2> lit{};
+            for (unsigned y = 0; y < 54; ++y) for (unsigned x = 0; x < 500; ++x) {
+                const auto* sample = static_cast<const std::uint8_t*>(mapped.pData)+y*mapped.RowPitch+x*4;
+                if (sample[0] || sample[1] || sample[2]) ++lit[y < 31 ? 0 : 1];
+            }
+            host.context->Unmap(staging,0); return lit;
+        };
+        const auto desktopHasHud = [&](bool expected) {
+            const auto deadline = GetTickCount64()+1000;
+            std::array<unsigned,2> lit{};
+            do {
+                DwmFlush(); host.pump();
+                lit = desktopHudPixels(host.window);
+                if (expected ? lit[0] > 20 && lit[1] > 20 : lit[0] == 0 && lit[1] == 0) return true;
+                Sleep(10);
+            } while (GetTickCount64() < deadline);
+            std::fprintf(stderr,"HUD desktop: first=%u second=%u expected=%d foreground=%d overlay-visible=%d\n",
+                lit[0],lit[1],expected,GetForegroundWindow() == host.window,IsWindowVisible(streamerWindow()));
+            return false;
+        };
+        draw();
+        check(gameHudPixels() == std::array<unsigned,2>{0,0},"Streamer HUD leaked into the game capture buffer.");
+        HWND overlay = streamerWindow();
+        check(overlay && IsWindowVisible(overlay),"Streamer HUD was removed locally instead of moving to the overlay.");
+        check(desktopHasHud(false),"Windows capture included the excluded HUD text.");
+        // Inspect the real DLL's HUD without presenting another game frame while unprotected.
+        check(SetWindowDisplayAffinity(overlay,0) && desktopHasHud(true),"Both HUD lines were not visible on the local desktop.");
+        check(SetWindowDisplayAffinity(overlay,0x11) && desktopHasHud(false),"HUD capture exclusion did not restore.");
+        cs2::Settings hudSettings = cs2::loadSettings(join(runtimeDirectory,L"settings.ini"));
+        cs2::loader::Handle settingsChanged(OpenEventW(EVENT_MODIFY_STATE,FALSE,eventName(L"Settings").c_str()));
+        check(settingsChanged && hudSettings.streamerMode && hudSettings.aim.enabled,"HUD fixture settings were not active.");
+        hudSettings.streamerMode = false;
+        check(cs2::saveSettings(join(runtimeDirectory,L"settings.ini"),hudSettings) && SetEvent(settingsChanged.value),
+            "HUD fixture could not disable Streamer Mode.");
+        draw();
+        const auto ordinary = gameHudPixels();
+        check(ordinary[0] > 20 && ordinary[1] > 20 && !streamerWindow(),"Disabling Streamer Mode did not restore both HUD lines.");
+        hudSettings.streamerMode = true;
+        check(cs2::saveSettings(join(runtimeDirectory,L"settings.ini"),hudSettings) && SetEvent(settingsChanged.value),
+            "HUD fixture could not reenable Streamer Mode.");
+        draw();
+        check(gameHudPixels() == std::array<unsigned,2>{0,0} && streamerWindow(),"Reenabled Streamer Mode recorded HUD text.");
+        cs2::release(staging); cs2::release(target); cs2::release(buffer);
+        std::puts("PASS: hooked Streamer HUD; both lines visible locally, excluded from Windows capture, restored when disabled.");
+    }
     check(SUCCEEDED(host.chain->ResizeBuffers(0,640,480,DXGI_FORMAT_UNKNOWN,0)),"Internal hook blocked swap-chain resize.");
     host.chain->Present(0,0);
     HANDLE stop = OpenEventW(EVENT_MODIFY_STATE,FALSE,eventName(L"Stop").c_str());
@@ -1383,9 +1900,20 @@ void lifecycle(Host& host, const std::wstring& runtimeDirectory) {
     }
     check(GetModuleHandleW(L"CS2Internal.dll") == nullptr,"Internal DLL did not unload from the isolated host.");
     check(GetWindowLongPtrW(host.window,GWLP_WNDPROC) == originalWindowProcedure,"DLL unload retained its menu input procedure.");
+    if (verifyStreamerHud) check(!streamerWindow(),"DLL unload retained the Streamer HUD window.");
     check(SUCCEEDED(host.chain->Present(0,0)),"Present was not usable after DLL unload.");
     CloseHandle(stop); CloseHandle(ready); CloseHandle(failed); CloseHandle(rendered);
     ShowWindow(host.window,SW_HIDE);
+    if (verifyStreamerHud) SetWindowPos(host.window,HWND_NOTOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+}
+void streamerHudLifecycle(Host& host, const std::wstring& root, const std::wstring& runtimeDirectory) {
+    const auto fixture = join(root,L"build\\internal\\streamer-hud-runtime");
+    check(CreateDirectoryW(fixture.c_str(),nullptr) || GetLastError() == ERROR_ALREADY_EXISTS,"HUD runtime directory unavailable.");
+    check(CopyFileW(join(runtimeDirectory,L"CS2Internal.dll").c_str(),join(fixture,L"CS2Internal.dll").c_str(),FALSE) &&
+        CopyFileW(join(root,L"offsets.ini").c_str(),join(fixture,L"offsets.ini").c_str(),FALSE),"HUD runtime fixture could not be copied.");
+    cs2::Settings settings; settings.streamerMode = settings.aim.enabled = settings.aim.toggle = true;
+    check(cs2::saveSettings(join(fixture,L"settings.ini"),settings),"HUD runtime fixture settings could not be written.");
+    lifecycle(host,fixture,true);
 }
 void loaderDiagnostics() {
     std::wstring commandLine;
@@ -1482,12 +2010,14 @@ int wmain(int argc, wchar_t** argv) {
     try {
         if (argc == 2 && std::wstring(argv[1]) == L"--child-host") return childHost();
         if (argc == 2 && std::wstring(argv[1]) == L"--sdl-input-check") { sdlMenuInput(); return 0; }
+        if (argc == 2 && std::wstring(argv[1]) == L"--streamer-check") { Host host; streamerOverlay(host); return 0; }
+        if (argc == 4 && std::wstring(argv[1]) == L"--streamer-hud-check") { Host host; streamerHudLifecycle(host,argv[2],argv[3]); return 0; }
         check(argc == 2 || argc == 3,"Supply the project root and optional runtime directory.");
         const std::wstring root = argv[1];
         const std::wstring runtimeDirectory = argc == 3 ? argv[2] : join(root,L"bin\\internal");
-        configuration(root); memory(); aiming(); depthMath(); menuControls(); loaderDiagnostics();
+        configuration(root); memory(); aiming(); visibilityEffects(); smokeQueryResolution(); depthMath(); menuControls(); loaderDiagnostics();
         Host host;
-        menuInput(host); sdlMenuInput(); rendering(host,root); menuPreview(host,root); depthReading(host); depthConventions(host); partialCoverReading(host); partialPlayerTracking(host); sceneDepthReuse(host); lifecycle(host,runtimeDirectory); lifecycle(host,runtimeDirectory); remoteLoading(runtimeDirectory);
+        menuInput(host); sdlMenuInput(); rendering(host,root); menuPreview(host,root); streamerOverlay(host); depthReading(host); depthConventions(host); partialCoverReading(host); partialPlayerTracking(host); sceneDepthReuse(host); lifecycle(host,runtimeDirectory); streamerHudLifecycle(host,root,runtimeDirectory); remoteLoading(runtimeDirectory);
         std::printf("PASS: %d native checks; aim selection/activation/motion, GPU wall checks, config, poses, D3D11 state, resize, unload and child loader.\n",checks);
         return 0;
     } catch (const std::exception& ex) { std::fprintf(stderr,"FAIL: %s\n",ex.what()); return 1; }

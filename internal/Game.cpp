@@ -1,5 +1,6 @@
 // Built by Olivia — https://discord.gg/TuYdwURgMH
 #include "Game.h"
+#include "Visibility.h"
 #include <cfloat>
 
 namespace cs2 {
@@ -146,6 +147,7 @@ bool Game::capture(std::uintptr_t client, Frame& frame, std::string& status) {
     Frame next;
     next.team = frame.team;
     next.localPawn = localPawn;
+    next.flash = readFlashState(localPawn,offsets_);
     int localHealth{};
     std::uint8_t localLife{};
     next.localAlive = read(localPawn,offsets_.health,localHealth) && localHealth > 0 && localHealth <= 10000 &&
@@ -200,7 +202,7 @@ bool Game::capture(std::uintptr_t client, Frame& frame, std::string& status) {
 }
 bool Game::assist(std::uintptr_t client, const Frame& frame, const AimTarget& target, AimMotion& motion,
     float width, float height, int smoothing, double seconds, HWND window, std::string& error,
-    AimInputSender sendInput) const {
+    AimInputSender sendInput, const VisibilityEffects* effects) const {
     const auto fail = [&](const char* reason) { motion.reset(); error = reason; return false; };
     Vec3 eye;
     std::array<float,2> current{};
@@ -230,6 +232,10 @@ bool Game::assist(std::uintptr_t client, const Frame& frame, const AimTarget& ta
     if (!window || GetAncestor(GetForegroundWindow(),GA_ROOT) != GetAncestor(window,GA_ROOT)) {
         return fail("Aim paused / focus CS2.");
     }
+    if (effects && !effects->clear(target.world)) return fail("Aim paused / smoke obscures target or visibility data unavailable.");
+    // Recheck after target selection and GPU synchronization, immediately before input.
+    if (frame.flash != FlashState::Clear || readFlashState(pawn,offsets_) != FlashState::Clear)
+        return fail("Aim paused / flash obscures vision or flash data unavailable.");
     if (movement.x || movement.y) {
         INPUT input{};
         input.type = INPUT_MOUSE;

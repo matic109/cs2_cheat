@@ -82,6 +82,7 @@ bool loadOffsets(const std::wstring& path, Offsets& result, std::string& error) 
         {"m_vecMins", &candidate.mins}, {"m_vecMaxs", &candidate.maxs}, {"m_modelState", &candidate.modelState},
         {"bone_array_offset", &candidate.boneArray}, {"bone_stride", &candidate.boneStride},
         {"m_entitySpottedState", &candidate.spotted}, {"m_bSpottedByMask", &candidate.spottedBy},
+        {"m_flFlashOverlayAlpha", &candidate.flashOverlayAlpha}, {"m_flFlashScreenshotAlpha", &candidate.flashScreenshotAlpha},
         {"entity_chunk_offset", &candidate.chunkOffset}
     };
     for (std::size_t i = 0; i < std::size(fields); ++i) {
@@ -91,6 +92,9 @@ bool loadOffsets(const std::wstring& path, Offsets& result, std::string& error) 
             error = std::string("Missing or invalid offset: ") + fields[i].name;
             return false;
         }
+    }
+    if (!candidate.flashOverlayAlpha || !candidate.flashScreenshotAlpha) {
+        error = "Missing flash visibility offsets; refresh offsets."; return false;
     }
     std::uint32_t count{};
     const auto found = ini.find("max_players");
@@ -142,6 +146,7 @@ Settings loadSettings(const std::wstring& path) {
     result.teammates = flag(ini, "teammates", false);
     result.glow = flag(ini, "glow", true);
     result.spottingColors = flag(ini, "spotting_colors", true);
+    result.streamerMode = flag(ini, "streamer_mode", false);
     const auto range = ini.find("max_distance_m");
     std::uint32_t distance{};
     if (range != ini.end() && number(range->second, distance) && distance <= 1000) result.maxDistance = static_cast<int>(distance);
@@ -164,11 +169,11 @@ bool saveSettings(const std::wstring& path, const Settings& s) {
     const auto b = [](bool value) { return value ? "True" : "False"; };
     const int written = std::fprintf(file,
         "# Built by Olivia — https://discord.gg/TuYdwURgMH\n"
-        "enabled=%s\nboxes=%s\nnames=%s\nhealth=%s\ndistances=%s\nteammates=%s\nmax_distance_m=%d\nglow=%s\nspotting_colors=%s\n"
+        "enabled=%s\nboxes=%s\nnames=%s\nhealth=%s\ndistances=%s\nteammates=%s\nmax_distance_m=%d\nglow=%s\nspotting_colors=%s\nstreamer_mode=%s\n"
         "aim_enabled=%s\naim_wall_check=%s\naim_team_check=%s\naim_toggle=%s\naim_draw_fov=%s\n"
         "aim_parts=%u\naim_key=%d\naim_fov_px=%d\naim_smoothing=%d\n",
         b(s.enabled), b(s.boxes), b(s.names), b(s.health), b(s.distances), b(s.teammates), s.maxDistance,
-        b(s.glow), b(s.spottingColors),b(s.aim.enabled),b(s.aim.wallCheck),b(s.aim.teamCheck),b(s.aim.toggle),
+        b(s.glow), b(s.spottingColors), b(s.streamerMode), b(s.aim.enabled),b(s.aim.wallCheck),b(s.aim.teamCheck),b(s.aim.toggle),
         b(s.aim.drawFov),s.aim.parts,s.aim.key,s.aim.fov,s.aim.smoothing);
     const bool flushed = std::fflush(file) == 0;
     const bool closed = std::fclose(file) == 0;

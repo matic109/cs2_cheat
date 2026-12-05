@@ -13,7 +13,7 @@ A Windows x64 client with an internal Direct3D 11 menu and a separate external o
 - Distance labels.
 - Show teammates.
 - Internal body glow: a saturated, shaded body surface with glossy highlights, a bright rim and soft tinted bloom; visible enemies glow green and occluded enemies red, independent of the ESP visibility-color switch. Its outline comes from joined pose volumes and approximates the character rather than replacing the original model material.
-- Internal visibility colors: green when any sampled body part is exposed on screen, red behind opaque cover, grey when scene depth or pose data is unavailable, and cyan for teammates. ESP remains drawn regardless of the Aim Helper Wall check; the helper uses the shared current-frame scene depth only for target selection. ESP and aim remain independent of aim activation and body-part selection.
+- Internal visibility colors: green when any sampled body part is exposed on screen without smoke, red behind opaque cover or smoke and while fully flashed, grey when required visibility data is unavailable, and cyan for teammates. ESP remains drawn regardless of the Aim Helper Wall check. ESP visibility is independent of aim radius, activation and body-part selection.
 - The separate external overlay retains network spotting colors; it does not capture rendered scene depth.
 - Maximum display distance: 0–1,000 metres; 0 means unlimited.
 
@@ -23,7 +23,8 @@ A Windows x64 client with an internal Direct3D 11 menu and a separate external o
 - Configurable keyboard or mouse activation key.
 - Hold or Toggle activation mode.
 - Choose preferred parts independently: head, neck, chest, pelvis, arms, and legs. With Wall check enabled, covered preferences fall back to another confirmed exposed part of that enemy. No selected preferences means no aiming. With Wall check disabled, only selected parts are used.
-- Wall check: track partially exposed enemies by testing for geometry in front of each candidate body point, including small edges and limb samples between joints. Scenery behind an enemy is allowed, including when the character does not write to the scene depth buffer. A wall under the crosshair or elsewhere along the screen movement does not block an exposed target point. Full cover stops movement on the same update. Missing or empty current depth also stops movement. Clear the target, movement remainder and smoothing timer before mouse input. All paths respect aim radius, distance and teammate settings. Rendered visibility is not a ballistic shootability or wall-penetration calculation; smoke is not modeled.
+- Wall check: track partially exposed enemies by testing for geometry in front of each candidate body point, including small edges and limb samples between joints. Scenery behind an enemy is allowed, including when the character does not write to the scene depth buffer. A wall under the crosshair or elsewhere along the screen movement does not block an exposed target point. Full cover stops movement on the same update. Missing or empty current depth also stops movement. Clear the target, movement remainder and smoothing timer before mouse input. All paths respect aim radius, distance and teammate settings. This is not a ballistic shootability or wall-penetration calculation.
+- Automatic smoke/flash checks always apply, including with Wall check disabled. Smoke uses the client's current normalized line-of-sight density from the camera to each tested body surface, including growth and fade. Full flash uses current overlay/screenshot opacity, not flash duration or maximum alpha. Obscured targets stop assistance and turn red; clear targets resume automatically without resetting Hold/Toggle activation. The final input path checks smoke and rereads flash state again before submitting movement. An unavailable engine smoke query or invalid flash data pauses assistance.
 - Preserve completed depth passes before their textures are unbound or cleared for later weapon/effect work. Scene-sized passes with more depth-writing draws take priority. Viewport offsets, sizes and hardware depth ranges are included in sampling. Blocked aim probes log their scene/target depth and viewport beside the launcher for diagnosis.
 - Toggle activation stays on through cover, missing targets, menu/focus pauses, death, data/input failures and frame stalls, then resumes movement when a body surface is exposed and gameplay is active. The activation key turns it off; explicitly disabling the helper, changing the key/mode or unloading also resets it. The HUD distinguishes Toggle ON/OFF from temporarily paused tracking.
 - Skip teammates, independent of the Visuals teammate switch.
@@ -33,6 +34,14 @@ A Windows x64 client with an internal Direct3D 11 menu and a separate external o
 - Maximum target distance, shared with Visuals.
 
 Aim assistance runs in the internal build and submits relative mouse movement without firing or writing view angles. Opening the internal menu frees the cursor and blocks gameplay input; closing it restores game controls. Settings save immediately.
+
+## Streamer
+
+The internal menu has a **Streamer** page alongside **Aim helper** and **Visuals**. Its **Streamer Mode** master toggle is off by default and saves as `streamer_mode=True/False`. Enabling it routes ESP (including names, health and distance labels), Body Glow, Box ESP, the Aim Helper Preview (aim circle, target line and marker) and the top-left status HUD into a separate transparent, input-transparent window with Windows capture exclusion. The `Matictf / Insert menu / End unload` and aim tracking/Toggle lines remain visible locally through this overlay. Local rendering settings and aim input stay enabled. Switching it off restores the original game-frame rendering path.
+
+This path requires Windows 10 version 2004 or newer and windowed/borderless gameplay. It uses `WDA_EXCLUDEFROMCAPTURE`, which applies to supported Windows capture paths; it is not a guarantee for every Medal capture mode or an external capture device. Record a short Medal clip to confirm the result on your setup. The open menu and capture-failure warning remain part of the game frame. If exclusion or presentation fails, local visuals fall back to the original rendering path and the menu/HUD explicitly reports **Streamer Mode INACTIVE / visuals may be recorded**. Toggle the setting off and on after correcting the cause. See [Microsoft's display-affinity documentation](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowdisplayaffinity).
+
+The overlay window applies placement on its own thread and confirms that it is visible and topmost before reporting successful presentation. Build and test this version with `Build-Internal.cmd -Test -OutputName internal-streamer-hud`; the launcher and its companion files are written to `bin\internal-streamer-hud`. The native fixtures check local desktop visibility, Windows GDI capture exclusion and both HUD lines through the actual DLL's on/off transitions; Medal recording still needs a clip from the actual setup.
 
 ## Build
 
@@ -118,4 +127,4 @@ The updater retrieves a validated snapshot from [a2x/cs2-dumper](https://github.
 
 ## Repository contents
 
-Source, build scripts, default configuration, tests, documentation, and the required MinHook source/license are tracked. Compiled files, build output, logs, local overrides, credentials, and development tools are excluded by `.gitignore`. Build locally to generate the runtime files.
+Source, build scripts, public default configuration, tests, documentation, and the required MinHook source/license are tracked. The only packaged build is `dist/Matictf`, containing the latest launcher, loader, DLL, public configuration, README and license. Older local builds, duplicate launchers, test executables, debug files, logs, personal runtime preferences and development tools are excluded by `.gitignore`.

@@ -288,6 +288,19 @@ bool Renderer::font() {
 void Renderer::begin(float width, float height) {
     width_ = width; height_ = height; batch_.clear(); bodies_.clear();
 }
+bool Renderer::clear(IDXGISwapChain* chain) {
+    if (!chain || !device_ || !context_) return false;
+    ID3D11Texture2D* buffer{};
+    ID3D11RenderTargetView* target{};
+    HRESULT hr = chain->GetBuffer(0,__uuidof(ID3D11Texture2D),reinterpret_cast<void**>(&buffer));
+    if (SUCCEEDED(hr)) hr = device_->CreateRenderTargetView(buffer,nullptr,&target);
+    release(buffer);
+    if (FAILED(hr)) return false;
+    const FLOAT transparent[] = {0,0,0,0};
+    context_->ClearRenderTargetView(target,transparent);
+    release(target);
+    return true;
+}
 void Renderer::triangle(Point a, Point b, Point c, Color color) {
     if (batch_.size()+3 > MaxVertices || width_ <= 0 || height_ <= 0) return;
     for (const Point p : {a,b,c}) batch_.push_back({2*p.x/width_-1,1-2*p.y/height_,
@@ -380,14 +393,16 @@ void Renderer::frame(const Frame& frame, const Settings& settings) {
             (settings.maxDistance > 0 && player.metres > settings.maxDistance)) continue;
         Box box;
         if (!hitboxBox(player,frame.matrix,width_,height_,box)) continue;
+        const bool obscured = frame.flash == FlashState::Blinded || player.obscuration == Obscuration::Smoke ||
+            player.obscuration == Obscuration::Flash;
         Color color{1.0f,0.28f,0.3f,1};
         if (player.team == frame.team) color = {0.39f,0.83f,0.82f,1};
-        else if (settings.spottingColors && player.visibility == Visibility::Visible) color = {0.3f,0.92f,0.5f,1};
-        else if (settings.spottingColors && player.visibility == Visibility::Unknown) color = {0.64f,0.68f,0.76f,1};
+        else if (!obscured && settings.spottingColors && player.visibility == Visibility::Visible) color = {0.3f,0.92f,0.5f,1};
+        else if (!obscured && settings.spottingColors && player.visibility == Visibility::Unknown) color = {0.64f,0.68f,0.76f,1};
         Color glowColor{1.0f,0.07f,0.10f,1};
         if (player.team == frame.team) glowColor = {0.39f,0.83f,0.82f,1};
-        else if (player.visibility == Visibility::Visible) glowColor = {0.08f,1.0f,0.24f,1};
-        else if (player.visibility == Visibility::Unknown) glowColor = {0.68f,0.68f,0.68f,1};
+        else if (!obscured && player.visibility == Visibility::Visible) glowColor = {0.08f,1.0f,0.24f,1};
+        else if (!obscured && player.visibility == Visibility::Unknown) glowColor = {0.68f,0.68f,0.68f,1};
         if (settings.glow && player.hasPose) body(player,frame,glowColor);
         if (settings.boxes) {
             const Point corners[] = {{box.left,box.top},{box.right,box.top},{box.right,box.bottom},{box.left,box.bottom}};
@@ -428,7 +443,7 @@ void Renderer::aimGuide(const Settings& settings, const AimTarget* target) {
     }
 }
 void Renderer::menu(const Settings& s, const MenuState& state, const std::string& status, const std::string& aimStatus,
-    const MenuPointer& pointer) {
+    const MenuPointer& pointer, const std::string& streamerStatus) {
     if (!state.visible) return;
     const auto layout = MenuLayout::fit(width_,height_);
     if (layout.scale <= 0) return;
@@ -487,14 +502,15 @@ void Renderer::menu(const Settings& s, const MenuState& state, const std::string
         box(bounds.x+1,bounds.y+32,bounds.width-2,1,border);
         icon(bounds.x+13,bounds.y+7,kind,accent); label(bounds.x+38,bounds.y+6,title,white,bounds.width-80);
     };
+    const int page = state.page();
     const auto focus = [&](int row) {
-        const auto bounds = MenuLayout::row(state.aimPage,row);
+        const auto bounds = MenuLayout::row(page,row);
         if (bounds.contains(mouse) || (state.selected == row && row != 0))
             box(bounds.x-2,bounds.y,bounds.width+4,bounds.height,{0.092f,0.092f,0.092f,1});
     };
     const auto check = [&](int row, const char* title, bool value) {
         focus(row);
-        const auto bounds = MenuLayout::row(state.aimPage,row);
+        const auto bounds = MenuLayout::row(page,row);
         label(bounds.x,bounds.y+4,title,foreground,bounds.width-30);
         const float x = bounds.x+bounds.width-14, y = bounds.y+(bounds.height-12)*0.5f;
         box(x,y,12,12,value ? accent : Color{0.25f,0.25f,0.25f,1});
@@ -503,7 +519,7 @@ void Renderer::menu(const Settings& s, const MenuState& state, const std::string
     };
     const auto slider = [&](int row, const char* title, int value, int low, int high) {
         focus(row);
-        const auto bounds = MenuLayout::row(state.aimPage,row);
+        const auto bounds = MenuLayout::row(page,row);
         label(bounds.x,bounds.y,title,foreground,bounds.width-55,0.93f);
         const auto number = std::to_string(value);
         label(bounds.x+bounds.width-textWidth(number)*0.93f,bounds.y,number,foreground,60,0.93f);
@@ -528,24 +544,27 @@ void Renderer::menu(const Settings& s, const MenuState& state, const std::string
     stroke({116,10},{140,12},1.5f,accent);
     box(223,1,1,576,{0.13f,0.13f,0.13f,1}); box(1,63,918,1,{0.13f,0.13f,0.13f,1});
     label(26,84,"CONTROLS",muted,180,0.87f);
-    label(250,23,state.aimPage ? "Aim helper" : "Visuals",foreground,320);
+    const char* pageTitles[] = {"Aim helper","Visuals","Streamer"};
+    label(250,23,pageTitles[page],foreground,320);
     label(754,25,"CS2 / INTERNAL",muted,115,0.85f);
     button({878,19,26,26},"x");
-    for (const bool aimPage : {true,false}) {
-        const auto nav = MenuLayout::navigation(aimPage);
-        const bool active = state.aimPage == aimPage;
+    for (int navPage = 0; navPage < 3; ++navPage) {
+        const auto nav = MenuLayout::navigation(navPage);
+        const bool active = page == navPage;
         if (active || nav.contains(mouse)) box(nav.x,nav.y,nav.width,nav.height,active ? Color{0.12f,0.075f,0.071f,1} : surface);
         if (active) box(nav.x,nav.y+7,2,nav.height-14,accent);
-        icon(nav.x+20,nav.y+12,aimPage ? 0 : 4,active ? accent : muted);
-        label(nav.x+53,nav.y+11,aimPage ? "Aim helper" : "Visuals",active ? foreground : muted,130);
+        icon(nav.x+20,nav.y+12,navPage == 0 ? 0 : navPage == 1 ? 4 : 3,active ? accent : muted);
+        label(nav.x+53,nav.y+11,pageTitles[navPage],active ? foreground : muted,130);
     }
     label(27,477,"Insert / show or hide",muted,175,0.85f);
     label(27,499,"Tab / switch page",muted,175,0.85f);
     label(27,521,"End / unload",muted,175,0.85f);
-    card({244,81,320,state.aimPage ? 215.0f : 391.0f},state.aimPage ? "Aim helper" : "Visuals",state.aimPage ? 0 : 4);
-    const bool master = state.aimPage ? s.aim.enabled : s.enabled;
+    const float masterHeight = page == 0 ? 215.0f : page == 1 ? 391.0f : 160.0f;
+    const char* masterTitle = page == 0 ? "Aim helper" : page == 1 ? "Visuals" : "Streamer Mode";
+    card({244,81,320,masterHeight},masterTitle,page == 0 ? 0 : page == 1 ? 4 : 3);
+    const bool master = page == 0 ? s.aim.enabled : page == 1 ? s.enabled : s.streamerMode;
     rounded({516,91,32,14},7,master ? accent : border); disc(master ? 541.0f : 523.0f,98,5,master ? white : muted);
-    if (state.aimPage) {
+    if (page == 0) {
         card({580,81,320,215},s.aim.wallCheck ? "Preferred body parts" : "Target body parts",1);
         card({244,310,320,162},"Aim settings",2);
         card({580,310,320,162},"Aim status",3);
@@ -567,13 +586,13 @@ void Renderer::menu(const Settings& s, const MenuState& state, const std::string
             remaining.erase(0,end); while (!remaining.empty() && remaining.front() == ' ') remaining.erase(0,1);
         }
         slider(14,"Max distance / metres",s.maxDistance,0,1000);
-    } else {
+    } else if (page == 1) {
         card({580,81,320,149},"Display distance",2); card({580,245,320,227},"Visibility colors",4);
         const char* labels[] = {"Player boxes","Player names","Health bars","Distance labels","Show teammates","Body glow (F10)","Visibility colors"};
         const bool values[] = {s.boxes,s.names,s.health,s.distances,s.teammates,s.glow,s.spottingColors};
         for (int row = 1; row < VisualRowCount-1; ++row) check(row,labels[row-1],values[row-1]);
         slider(8,"Max distance / metres",s.maxDistance,0,1000); label(594,196,"0 = unlimited distance",muted,290,0.88f);
-        const char* descriptions[] = {"Visible on screen","Behind cover","Scene depth unavailable"};
+        const char* descriptions[] = {"Visible on screen","Cover / smoke / flash","Visibility unavailable"};
         const Color dots[] = {{0.3f,0.92f,0.5f,1},{1.0f,0.28f,0.3f,1},{0.64f,0.68f,0.76f,1}};
         for (int row = 0; row < 3; ++row) {
             disc(598,300+static_cast<float>(row)*32,2.5f,dots[row]);
@@ -582,6 +601,16 @@ void Renderer::menu(const Settings& s, const MenuState& state, const std::string
         label(594,392,"Checks exposed body parts against depth.",muted,292,0.85f);
         label(259,410,"F6  ESP     F7  teammates",muted,290,0.88f);
         label(259,431,"F8  names   F10  body glow",muted,290,0.88f);
+    } else {
+        card({580,81,320,215},"Capture routing",3);
+        label(594,126,"Local overlay stays visible.",foreground,292,0.93f);
+        label(594,153,"Uses Windows capture exclusion.",foreground,292,0.93f);
+        label(594,180,"Windowed / borderless required.",muted,292,0.88f);
+        label(594,207,"Verify with a short Medal clip.",muted,292,0.88f);
+        label(594,248,streamerStatus.empty() ? "Off" : streamerStatus,foreground,292,0.88f);
+        label(258,131,"ESP, body glow, boxes and aim preview",foreground,292,0.9f);
+        label(258,157,"move to the excluded overlay window.",muted,292,0.88f);
+        label(258,199,"Aim settings and input stay unchanged.",muted,292,0.88f);
     }
     disc(250,496,2.5f,accent); label(264,486,state.binding ? "Press a keyboard key or mouse button / Esc cancels" : status,muted,628,0.91f);
     button(MenuLayout::action(0),"Reload offsets"); button(MenuLayout::action(1),"Unload helper"); button(MenuLayout::action(2),"Hide menu");

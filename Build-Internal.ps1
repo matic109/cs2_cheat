@@ -31,9 +31,9 @@ foreach ($espSourceName in @('buffer.c', 'hook.c', 'trampoline.c', 'hde\hde64.c'
     if ($LASTEXITCODE -ne 0) { throw ('MinHook compilation failed: ' + $espSourceName) }
     $espHookObjects += $espObject
 }
-$espLibrarySources = @('internal\Config.cpp','internal\Game.cpp','internal\Aim.cpp','internal\Menu.cpp','internal\MenuInput.cpp','internal\SdlInput.cpp','internal\SceneDepth.cpp','internal\Renderer.cpp','internal\Runtime.cpp') |
+$espLibrarySources = @('internal\Config.cpp','internal\Game.cpp','internal\Aim.cpp','internal\Visibility.cpp','internal\Menu.cpp','internal\MenuInput.cpp','internal\SdlInput.cpp','internal\SceneDepth.cpp','internal\Renderer.cpp','internal\StreamerOverlay.cpp','internal\Runtime.cpp') |
     ForEach-Object { Join-Path $PSScriptRoot $_ }
-$espLibraries = @('-ld3d11','-ldxgi','-ld3dcompiler_47','-lgdi32','-luser32')
+$espLibraries = @('-ld3d11','-ldxgi','-ld3dcompiler_47','-ldcomp','-ldwmapi','-lgdi32','-luser32')
 & $ZigPath 'c++' @espCpp '-shared' @espLibrarySources @espHookObjects @espLibraries '-o' (Join-Path $espOutput 'CS2Internal.dll')
 if ($LASTEXITCODE -ne 0) { throw 'Internal DLL compilation failed.' }
 & $ZigPath 'c++' @espCpp '-municode' '-Wl,--subsystem,windows' (Join-Path $PSScriptRoot 'internal\Loader.cpp') '-luser32' '-o' (Join-Path $espOutput 'CS2Internal.Loader.exe')
@@ -58,7 +58,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $espOutput 'settings.ini'))) {
 }
 Write-Output ('Built internal DLL and EXE with Zig ' + $espCompilerVersion + ': ' + $espOutput)
 if ($Test) {
-    $espTestSources = @('internal\Config.cpp','internal\Game.cpp','internal\Aim.cpp','internal\Menu.cpp','internal\MenuInput.cpp','internal\SdlInput.cpp','internal\SceneDepth.cpp','internal\Renderer.cpp','tests\NativeTests.cpp') |
+    $espTestSources = @('internal\Config.cpp','internal\Game.cpp','internal\Aim.cpp','internal\Visibility.cpp','internal\Menu.cpp','internal\MenuInput.cpp','internal\SdlInput.cpp','internal\SceneDepth.cpp','internal\Renderer.cpp','internal\StreamerOverlay.cpp','tests\NativeTests.cpp') |
         ForEach-Object { Join-Path $PSScriptRoot $_ }
     & $ZigPath 'c++' @espCpp '-municode' @espTestSources @espHookObjects @espLibraries '-o' (Join-Path $espOutput 'CS2Internal.Tests.exe')
     if ($LASTEXITCODE -ne 0) { throw 'Internal tests compilation failed.' }

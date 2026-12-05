@@ -155,7 +155,7 @@ namespace Cs2External
     internal sealed class Settings
     {
         internal bool Enabled = true, Boxes = true, Names = true, Health = true, Distances = true;
-        internal bool Glow = true, VisibilityColors = true;
+        internal bool Glow = true, VisibilityColors = true, StreamerMode;
         internal bool Teammates;
         internal int MaxDistance = 300;
         internal bool AimEnabled, AimWallCheck = true, AimTeamCheck = true, AimToggle, AimDrawFov = true;
@@ -165,7 +165,7 @@ namespace Cs2External
         {
             Enabled = other.Enabled; Boxes = other.Boxes; Names = other.Names; Health = other.Health;
             Distances = other.Distances; Teammates = other.Teammates; MaxDistance = other.MaxDistance;
-            Glow = other.Glow; VisibilityColors = other.VisibilityColors;
+            Glow = other.Glow; VisibilityColors = other.VisibilityColors; StreamerMode = other.StreamerMode;
             AimEnabled = other.AimEnabled; AimWallCheck = other.AimWallCheck; AimTeamCheck = other.AimTeamCheck;
             AimToggle = other.AimToggle; AimDrawFov = other.AimDrawFov; AimParts = other.AimParts; AimKey = other.AimKey;
             AimFov = other.AimFov; AimSmoothing = other.AimSmoothing;
@@ -185,6 +185,7 @@ namespace Cs2External
             settings.Teammates = GetBool(data, "teammates", false);
             settings.Glow = GetBool(data, "glow", true);
             settings.VisibilityColors = GetBool(data, "spotting_colors", true);
+            settings.StreamerMode = GetBool(data, "streamer_mode", false);
             string raw;
             int distance;
             if (data.TryGetValue("max_distance_m", out raw) && Int32.TryParse(raw,
@@ -225,9 +226,9 @@ namespace Cs2External
                 "# Built by Olivia — https://discord.gg/TuYdwURgMH\n" +
                 "enabled={0}\nboxes={1}\nnames={2}\nhealth={3}\ndistances={4}\nteammates={5}\nmax_distance_m={6}\nglow={7}\nspotting_colors={8}\n" +
                 "aim_enabled={9}\naim_wall_check={10}\naim_team_check={11}\naim_toggle={12}\naim_draw_fov={13}\n" +
-                "aim_parts={14}\naim_key={15}\naim_fov_px={16}\naim_smoothing={17}\n",
+                "aim_parts={14}\naim_key={15}\naim_fov_px={16}\naim_smoothing={17}\nstreamer_mode={18}\n",
                 Enabled, Boxes, Names, Health, Distances, Teammates, MaxDistance, Glow, VisibilityColors,
-                AimEnabled, AimWallCheck, AimTeamCheck, AimToggle, AimDrawFov, AimParts, AimKey, AimFov, AimSmoothing);
+                AimEnabled, AimWallCheck, AimTeamCheck, AimToggle, AimDrawFov, AimParts, AimKey, AimFov, AimSmoothing, StreamerMode);
             try
             {
                 string temporary = path + ".tmp";

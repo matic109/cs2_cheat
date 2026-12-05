@@ -3,7 +3,9 @@
 #include "Renderer.h"
 #include "Aim.h"
 #include "SceneDepth.h"
+#include "Visibility.h"
 #include "MenuInput.h"
+#include "StreamerOverlay.h"
 #include "MinHook.h"
 #include <dxgi1_2.h>
 #include <d3d11_1.h>
@@ -61,9 +63,12 @@ std::atomic<unsigned> callbacks{0};
 SRWLOCK renderLock = SRWLOCK_INIT;
 std::wstring directory;
 cs2::Renderer renderer;
+cs2::StreamerOverlay streamerOverlay;
 cs2::Game game;
 cs2::Settings settings;
 cs2::SceneDepth sceneDepth;
+std::uintptr_t smokeModule{};
+cs2::SmokeDensityQuery smokeQuery{};
 cs2::AimActivation aimActivation;
 cs2::AimMotion aimMotion;
 cs2::MenuController menu;
@@ -128,6 +133,7 @@ void log(const std::string& message) {
     std::fclose(file);
 }
 void reload() {
+    smokeModule = 0; smokeQuery = nullptr;
     cs2::Offsets offsets;
     configured = cs2::loadOffsets(directory+L"offsets.ini",offsets,status);
     if (configured) { game.configure(std::move(offsets)); status = "Offsets loaded."; }
@@ -190,14 +196,22 @@ void publishStatus() {
     std::memcpy(sharedStatus->text,text.data(),length); sharedStatus->text[length] = '\0';
     MemoryBarrier(); InterlockedIncrement(&sharedStatus->sequence);
 }
-void assist(std::uintptr_t client, const cs2::Frame& frame, float width, float height, bool foreground, HWND window, bool active) {
+void assist(std::uintptr_t client, const cs2::Frame& frame, const cs2::VisibilityEffects& effects,
+    float width, float height, bool foreground, HWND window, bool active, cs2::Renderer& guideRenderer) {
     const auto& a = settings.aim;
     if (!active || !frame.localAlive) {
         clearAimMotion();
         aimStatus = !a.enabled ? "Aim helper disabled." : !foreground ? "Aim paused / focus CS2." : menu.state().visible ? "Aim paused / close the menu." :
             !frame.localAlive ? "Aim paused / spawn first." :
             "Ready / "+cs2::aimKeyName(a.key)+(a.toggle ? " toggles aim." : " held to aim.");
-        if (a.enabled && foreground && !menu.state().visible) renderer.aimGuide(settings,nullptr);
+        if (a.enabled && foreground && !menu.state().visible) guideRenderer.aimGuide(settings,nullptr);
+        return;
+    }
+    if (effects.flash() != cs2::FlashState::Clear || !effects.available()) {
+        clearAimMotion();
+        aimStatus = effects.flash() == cs2::FlashState::Blinded ? "Aim paused / fully flashed." :
+            effects.flash() == cs2::FlashState::Unknown ? "Flash data unavailable / aim paused." : "Smoke visibility unavailable / aim paused.";
+        guideRenderer.aimGuide(settings,nullptr);
         return;
     }
     auto candidates = cs2::aimTrackingCandidates(frame,settings,width,height);
@@ -208,12 +222,12 @@ void assist(std::uintptr_t client, const cs2::Frame& frame, float width, float h
     else {
         tracking = cs2::chooseTrackingTarget(candidates,a.wallCheck,sceneDepth.available(),[&](cs2::AimTarget& candidate) {
             cs2::AimTarget exposed;
-            if (!sceneDepth.findTrackable(candidate,exposed) || exposed.score > static_cast<float>(a.fov*a.fov)) return false;
+            if (!sceneDepth.findTrackable(candidate,exposed,&effects) || exposed.score > static_cast<float>(a.fov*a.fov)) return false;
             candidate = exposed; return true;
-        },target);
+        },target,[&](const cs2::AimTarget& candidate) { return effects.clear(candidate.world); });
         found = tracking != cs2::AimTracking::None;
         if (!found) aimStatus = a.wallCheck ? (!sceneDepth.available() ? sceneDepth.status()+" / aim paused." :
-            "No exposed enemy part inside aim radius / aim paused.") : "No valid selected body part inside aim radius.";
+            "No exposed enemy part inside aim radius / cover or smoke.") : "Selected body parts obscured by smoke / aim paused.";
         if (!found && a.wallCheck && sceneDepth.available()) {
             const auto tick = GetTickCount64();
             if (!lastAimDepthLogTick || tick-lastAimDepthLogTick >= 2000) {
@@ -221,7 +235,7 @@ void assist(std::uintptr_t client, const cs2::Frame& frame, float width, float h
             }
         }
     }
-    renderer.aimGuide(settings,found ? &target : nullptr);
+    guideRenderer.aimGuide(settings,found ? &target : nullptr);
     if (!found) {
         clearAimMotion();
         return;
@@ -232,7 +246,7 @@ void assist(std::uintptr_t client, const cs2::Frame& frame, float width, float h
     aimClock = now;
     if (targetPawn != target.pawn || targetJoint != target.joint) aimMotion.reset();
     targetPawn = target.pawn; targetJoint = target.joint;
-    if (!game.assist(client,frame,target,aimMotion,width,height,a.smoothing,seconds,window,aimStatus)) clearAimMotion();
+    if (!game.assist(client,frame,target,aimMotion,width,height,a.smoothing,seconds,window,aimStatus,&SendInput,&effects)) clearAimMotion();
     else {
         const char* mode = tracking == cs2::AimTracking::Visible ?
             (target.preferred ? "Tracking visible selected part" : "Tracking exposed body part") : "Tracking selected part";
@@ -256,7 +270,7 @@ void render(IDXGISwapChain* chain, UINT flags) {
     }
     if (reloadEvent && WaitForSingleObject(reloadEvent,0) == WAIT_OBJECT_0) { reload(); clearAimMotion(); }
     if (menuEvent && WaitForSingleObject(menuEvent,0) == WAIT_OBJECT_0) { menu.open(); pauseAim(); }
-    // Backbuffer drawing cannot leak over another application; only hotkeys need foreground focus.
+    // Hotkeys and the separate composition window follow the game foreground state.
     const bool foreground = GetAncestor(GetForegroundWindow(),GA_ROOT) == GetAncestor(desc.OutputWindow,GA_ROOT);
     if (foreground) input();
     else { keys.fill(true); edges.fill(false); menu.suspend(); pauseAim(); }
@@ -279,6 +293,9 @@ void render(IDXGISwapChain* chain, UINT flags) {
     const bool aimActive = aimActivation.update(aim,aimDown,foreground && !menu.state().visible);
     if (!menu.state().visible || stopping.load()) menuInput.capture(false);
     if (stopping.load()) return;
+    const bool streamerActive = settings.streamerMode &&
+        streamerOverlay.begin(chain,desc.OutputWindow,buffer.Width,buffer.Height,foreground);
+    if (!settings.streamerMode) streamerOverlay.reset();
     ID3D11Device* device{};
     ID3D11DeviceContext* context{};
     if (FAILED(chain->GetDevice(__uuidof(ID3D11Device),reinterpret_cast<void**>(&device)))) return;
@@ -287,11 +304,17 @@ void render(IDXGISwapChain* chain, UINT flags) {
     cs2::release(device);
     struct ReleaseContext { ID3D11DeviceContext*& value; ~ReleaseContext() { cs2::release(value); } } releaseContext{context};
     renderer.begin(static_cast<float>(buffer.Width),static_cast<float>(buffer.Height));
+    cs2::Renderer& visualRenderer = streamerActive ? streamerOverlay.renderer() : renderer;
     if (configured && (settings.enabled || settings.aim.enabled)) {
         cs2::Frame frame;
         const auto client = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(L"client.dll"));
         if (client && game.capture(client,frame,status) && game.refreshCamera(client,frame)) {
-            if ((settings.enabled && (settings.spottingColors || settings.glow)) ||
+            if (smokeModule != client) {
+                smokeModule = client; smokeQuery = cs2::resolveSmokeQuery(client);
+                log(smokeQuery ? "Smoke visibility query resolved." : "Smoke visibility query unavailable / aim paused.");
+            }
+            const cs2::VisibilityEffects effects(frame,smokeQuery);
+            if (settings.enabled ||
                 (settings.aim.enabled && settings.aim.wallCheck)) {
                 sceneDepth.snapshot(context,frame.matrix);
                 const auto depthTick = GetTickCount64();
@@ -299,20 +322,34 @@ void render(IDXGISwapChain* chain, UINT flags) {
                     lastDepthLogTick = depthTick; lastDepthStatus = sceneDepth.status(); log(lastDepthStatus);
                 }
             }
-            if (settings.enabled && (settings.spottingColors || settings.glow))
-                sceneDepth.classify(frame,settings);
-            renderer.frame(frame,settings);
-            assist(client,frame,static_cast<float>(buffer.Width),static_cast<float>(buffer.Height),foreground,desc.OutputWindow,aimActive);
+            if (settings.enabled) sceneDepth.classify(frame,settings,&effects);
+            visualRenderer.frame(frame,settings);
+            assist(client,frame,effects,static_cast<float>(buffer.Width),static_cast<float>(buffer.Height),foreground,
+                desc.OutputWindow,aimActive,visualRenderer);
         } else { clearAimMotion(); aimStatus = "Game data unavailable / aim paused."; }
     } else if (configured) { status = "ESP paused / F6 resumes."; clearAimMotion(); aimStatus = "Aim helper disabled."; }
     else { clearAimMotion(); aimStatus = "Offsets unavailable / aim paused."; }
     if (settings.aim.enabled && settings.aim.toggle)
         aimStatus = std::string(aimActivation.latched() ? "Toggle ON / " : "Toggle OFF / ")+aimStatus;
+    if (!menu.state().visible) {
+        visualRenderer.text(12,10,"Matictf / Insert menu / End unload",{0.8f,0.8f,0.8f,1});
+        if (settings.aim.enabled) visualRenderer.text(12,32,aimStatus,{0.7f,0.85f,0.9f,1});
+    }
+    bool streamerPresented = streamerActive;
+    if (streamerActive && !streamerOverlay.present()) {
+        // Both renderers use the game device, so a failed excluded pass can retain local visuals.
+        if (!streamerOverlay.renderer().empty()) streamerOverlay.renderer().flush(chain);
+        streamerPresented = false;
+    }
+    const bool streamerFailed = settings.streamerMode && !streamerPresented;
+    const std::string streamerStatus = !settings.streamerMode ? "Off" : streamerPresented ? "Active / Windows capture exclusion" :
+        "Inactive / "+streamerOverlay.error();
+    if (streamerFailed) status = "Streamer Mode INACTIVE / visuals may be recorded. "+streamerOverlay.error();
     publishStatus();
-    if (menu.state().visible) renderer.menu(settings,menu.state(),status,aimStatus,menuPointer);
-    else renderer.text(12,10,"Matictf / Insert menu / End unload",{0.8f,0.8f,0.8f,1});
-    if (settings.aim.enabled && !menu.state().visible) renderer.text(12,32,aimStatus,{0.7f,0.85f,0.9f,1});
-    if (!renderer.flush(chain)) status = "Direct3D drawing failed.";
+    if (menu.state().visible) renderer.menu(settings,menu.state(),status,aimStatus,menuPointer,streamerStatus);
+    if (streamerFailed && !menu.state().visible)
+        renderer.text(12,54,"Streamer Mode INACTIVE / visuals may be recorded / "+streamerOverlay.error(),{1,0.3f,0.25f,1});
+    if (!renderer.empty() && !renderer.flush(chain)) status = "Direct3D drawing failed.";
     else if (!drewFrame) {
         drewFrame = true;
         log("First internal frame drawn.");
@@ -598,6 +635,7 @@ DWORD WINAPI worker(void*) {
     while (callbacks.load() != 0) Sleep(5);
     if (!menuInput.detach()) { log("Window input was subclassed again. Module retained with input disabled; restart CS2 to release it."); return 1; }
     while (menuInput.callbacks() != 0) Sleep(5);
+    streamerOverlay.reset();
     bool clear = false;
     for (int attempt = 0; attempt < 20; ++attempt) {
         if (callbacksOutsideModule()) { clear = true; break; }

@@ -3,6 +3,7 @@
 #include "Aim.h"
 
 namespace cs2 {
+class VisibilityEffects;
 using AimInputSender = decltype(&SendInput);
 class Game {
     struct Chunk { std::vector<std::uint8_t> bytes; std::uint64_t generation{}; bool readable{}; };
@@ -21,6 +22,6 @@ public:
     bool refreshCamera(std::uintptr_t client, Frame& frame) const;
     bool assist(std::uintptr_t client, const Frame& frame, const AimTarget& target, AimMotion& motion,
         float width, float height, int smoothing, double seconds, HWND window, std::string& error,
-        AimInputSender sendInput = &SendInput) const;
+        AimInputSender sendInput = &SendInput, const VisibilityEffects* effects = nullptr) const;
 };
 }

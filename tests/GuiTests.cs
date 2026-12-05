@@ -63,10 +63,10 @@ namespace Cs2External.Tests
                     Check(panel.Text == "Matictf / Settings" && panel.Controls.Find("AttributionLink",true).Length == 0,
                         "The client name or footer did not match the requested appearance.");
                     TabControl tabs = Find<TabControl>(panel, "FeatureTabs");
-                    Check(tabs.TabPages.Count == 2 && tabs.TabPages[0].Name == "VisualsPage" && tabs.TabPages[1].Name == "AimPage",
-                        "The restyle changed the available feature pages.");
-                    Check(Count<CheckBox>(panel) == 18 && Count<NumericUpDown>(panel) == 3 && Count<RadioButton>(panel) == 2,
-                        "The restyle added or removed settings controls.");
+                    Check(tabs.TabPages.Count == 3 && tabs.TabPages[0].Name == "VisualsPage" && tabs.TabPages[1].Name == "AimPage" &&
+                        tabs.TabPages[2].Name == "StreamerPage", "The Streamer page did not preserve the existing pages.");
+                    Check(Count<CheckBox>(panel) == 19 && Count<NumericUpDown>(panel) == 3 && Count<RadioButton>(panel) == 2,
+                        "The Streamer page changed unrelated settings controls.");
                     string clipped = ClippedControl(panel);
                     Check(clipped == null, "A settings control is clipped: " + clipped);
                     Check(tabs.SelectedTab.Name == "AimPage", "The aim helper was hidden on startup.");
@@ -78,18 +78,29 @@ namespace Cs2External.Tests
                     Find<RadioButton>(panel, "AimToggle").Checked = true;
                     Find<NumericUpDown>(panel, "AimRadius").Value = 230;
                     Find<NumericUpDown>(panel, "AimSmoothing").Value = 11;
+                    Find<Button>(panel, "StreamerNavigation").PerformClick();
+                    Check(tabs.SelectedTab.Name == "StreamerPage", "Streamer sidebar navigation did not open its page.");
+                    Check(!Find<CheckBox>(panel, "StreamerMode").Checked, "Streamer mode was enabled by default.");
+                    Find<CheckBox>(panel, "StreamerMode").Checked = true;
+                    Preview(panel, Path.Combine(root, "build", "internal", "streamer-gui-preview.png"));
                     Find<Button>(panel, "StartHelper").PerformClick();
                     Find<Button>(panel, "UnloadHelper").PerformClick();
                     Settings loaded = Settings.Load(path);
                     Check(loaded.AimEnabled && loaded.AimParts == 4 && loaded.AimToggle && !loaded.AimWallCheck &&
                         !loaded.AimTeamCheck && loaded.AimFov == 230 && loaded.AimSmoothing == 11,
                         "GUI edits did not reach the saved runtime settings.");
+                    Check(loaded.StreamerMode, "Streamer mode did not persist through the GUI settings writer.");
+                    Settings copied = new Settings(); copied.CopyFrom(loaded);
+                    Check(copied.StreamerMode, "Synchronizing settings discarded the Streamer selection.");
                     Check(starts == 1 && stops == 1 && edits >= 8, "GUI actions were not connected.");
                     settings.AimEnabled = false; settings.AimParts = 5; settings.AimKey = 5; settings.AimToggle = false;
+                    settings.StreamerMode = false;
                     panel.Sync();
                     Check(!Find<CheckBox>(panel, "AimEnabled").Checked && Find<CheckBox>(panel, "AimPartHead").Checked &&
                         Find<CheckBox>(panel, "AimPartChest").Checked && Find<RadioButton>(panel, "AimHold").Checked &&
-                        Find<Button>(panel, "AimKey").Text == "Mouse 4", "Runtime settings did not synchronize back into the GUI.");
+                         Find<Button>(panel, "AimKey").Text == "Mouse 4", "Runtime settings did not synchronize back into the GUI.");
+                    Check(!Find<CheckBox>(panel, "StreamerMode").Checked, "Runtime Streamer mode did not synchronize back into the GUI.");
+                    Find<Button>(panel, "AimNavigation").PerformClick();
                     panel.SetAimStatus("Ready / hold Mouse 4 to aim.");
                     Preview(panel, Path.Combine(root, "build", "internal", "aim-gui-preview.png"));
                     Find<Button>(panel, "VisualsNavigation").PerformClick();

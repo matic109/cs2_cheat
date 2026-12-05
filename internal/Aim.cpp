@@ -38,7 +38,7 @@ namespace {
 std::vector<AimTarget> collectAimCandidates(const Frame& frame, const Settings& settings, float width, float height, bool fallback) {
     std::vector<AimTarget> result;
     const auto& aim = settings.aim;
-    if (!aim.enabled || !frame.localAlive || (frame.team != 2 && frame.team != 3) ||
+    if (!aim.enabled || !frame.localAlive || frame.flash != FlashState::Clear || (frame.team != 2 && frame.team != 3) ||
         width < 1 || height < 1 || !std::isfinite(width) || !std::isfinite(height) ||
         aim.fov < 10 || aim.fov > 600 || !aim.parts || (aim.parts&~AimAllParts)) return result;
     const float radius = static_cast<float>(aim.fov);
@@ -90,12 +90,14 @@ std::vector<AimTarget> aimTrackingCandidates(const Frame& frame, const Settings&
     return collectAimCandidates(frame,settings,width,height,settings.aim.wallCheck);
 }
 bool chooseAimTarget(const std::vector<AimTarget>& candidates, bool wallCheck,
-    const std::function<bool(AimTarget&)>& visible, AimTarget& result) {
+    const std::function<bool(AimTarget&)>& visible, AimTarget& result,
+    const std::function<bool(const AimTarget&)>& unobscured) {
     result = {};
     bool found = false;
     for (auto target : candidates) {
         if (found && result.preferred && !target.preferred) continue;
         if (wallCheck && (!visible || !visible(target))) continue;
+        if (unobscured && !unobscured(target)) continue;
         if (!std::isfinite(target.score) || target.score < 0) continue;
         // An exposed point can differ from the joint centre; rank the actual aim point.
         if (!found || (target.preferred && !result.preferred) ||
@@ -104,11 +106,12 @@ bool chooseAimTarget(const std::vector<AimTarget>& candidates, bool wallCheck,
     return found;
 }
 AimTracking chooseTrackingTarget(const std::vector<AimTarget>& candidates, bool wallCheck, bool depthAvailable,
-    const std::function<bool(AimTarget&)>& visible, AimTarget& result) {
+    const std::function<bool(AimTarget&)>& visible, AimTarget& result,
+    const std::function<bool(const AimTarget&)>& unobscured) {
     result = {};
     // Visibility must be confirmed this frame; never retain a covered or stale target.
     if (wallCheck && (!depthAvailable || !visible)) return AimTracking::None;
-    if (!chooseAimTarget(candidates,wallCheck,visible,result)) return AimTracking::None;
+    if (!chooseAimTarget(candidates,wallCheck,visible,result,unobscured)) return AimTracking::None;
     return wallCheck ? AimTracking::Visible : AimTracking::Direct;
 }
 bool cameraOrigin(const std::array<float,16>& matrix, Vec3& result) {

@@ -4,6 +4,7 @@
 #include <d3d11.h>
 
 namespace cs2 {
+class VisibilityEffects;
 bool depthAllowsPoint(Vec3 world, const std::array<float,16>& matrix, float sample, float radius);
 bool matchDepthProjection(const std::array<float,16>& matrix, bool reversed, std::array<float,16>& result);
 
@@ -55,10 +56,11 @@ public:
     bool available() const;
     const std::string& status() const { return status_; }
     std::string describe(const AimTarget& target) const;
-    bool findVisible(const AimTarget& target, AimTarget& result) const;
-    bool findTrackable(const AimTarget& target, AimTarget& result) const;
+    bool findVisible(const AimTarget& target, AimTarget& result, const VisibilityEffects* effects = nullptr,
+        Obscuration* obstruction = nullptr) const;
+    bool findTrackable(const AimTarget& target, AimTarget& result, const VisibilityEffects* effects = nullptr) const;
     bool visible(const AimTarget& target) const;
-    void classify(Frame& frame, const Settings& settings) const;
+    void classify(Frame& frame, const Settings& settings, const VisibilityEffects* effects = nullptr) const;
     void finish();
     void reset();
 };

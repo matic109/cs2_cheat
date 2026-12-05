@@ -19,13 +19,19 @@ struct MenuLayout {
     static MenuLayout fit(float width, float height);
     Point local(Point screen) const;
     Point screen(Point local) const;
+    static int rowCount(int page);
+    static MenuBounds row(int page, int index);
+    static MenuBounds navigation(int page);
     static MenuBounds row(bool aimPage, int index);
     static MenuBounds navigation(bool aimPage);
     static MenuBounds action(int index);
 };
 struct MenuState {
     bool visible{true}, aimPage{true}, binding{};
+    bool streamerPage{};
     int selected{}, dragging{-1};
+    int page() const { return aimPage ? 0 : streamerPage ? 2 : 1; }
+    void page(int value) { aimPage = value == 0; streamerPage = value == 2; }
 };
 struct MenuResult {
     bool changed{}, reload{}, unload{};

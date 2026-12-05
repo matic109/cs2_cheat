@@ -1,5 +1,6 @@
 // Built by Olivia — https://discord.gg/TuYdwURgMH
 #include "SceneDepth.h"
+#include "Visibility.h"
 #include <d3dcompiler.h>
 
 namespace cs2 {
@@ -423,8 +424,10 @@ bool SceneDepth::sample(Point screen, float& depth) const {
     const auto y = std::min(readHeight_-1,static_cast<unsigned>(viewport_.TopLeftY+screen.y*viewport_.Height/height_));
     return readSample(x,y,depth);
 }
-bool SceneDepth::findVisible(const AimTarget& target, AimTarget& result) const {
+bool SceneDepth::findVisible(const AimTarget& target, AimTarget& result, const VisibilityEffects* effects,
+    Obscuration* obstruction) const {
     result = {};
+    if (obstruction) *obstruction = Obscuration::Clear;
     if (!available() || target.joint >= JointCount || !target.world.finite()) return false;
     static constexpr float radii[JointCount] = {4.5f,3.0f,8.0f,7.0f,3.5f,3.0f,2.5f,3.5f,3.0f,2.5f,4.5f,4.0f,3.0f,4.5f,4.0f,3.0f};
     const float radius = radii[target.joint];
@@ -438,6 +441,14 @@ bool SceneDepth::findVisible(const AimTarget& target, AimTarget& result) const {
         const bool farClear = depth == (range.reversed ? 0.0f : 1.0f);
         // World-only depth need not contain the character. Only nearer geometry occludes it.
         if ((farClear && !sceneContent_) || !unobstructed(range,depth,tolerance)) return false;
+        if (effects) {
+            const auto obscuration = effects->point(world);
+            if (obscuration != Obscuration::Clear) {
+                if (obstruction && (*obstruction != Obscuration::Unknown || obscuration == Obscuration::Unknown))
+                    *obstruction = obscuration;
+                return false;
+            }
+        }
         const float dx = screen.x-width_*0.5f, dy = screen.y-height_*0.5f;
         point = {screen,world,target.pawn,target.joint,dx*dx+dy*dy,target.preferred};
         return std::isfinite(point.score);
@@ -469,9 +480,9 @@ bool SceneDepth::findVisible(const AimTarget& target, AimTarget& result) const {
     }
     return found;
 }
-bool SceneDepth::findTrackable(const AimTarget& target, AimTarget& result) const {
+bool SceneDepth::findTrackable(const AimTarget& target, AimTarget& result, const VisibilityEffects* effects) const {
     // Cover under the crosshair must not hide an exposed point elsewhere on the enemy.
-    return findVisible(target,result);
+    return findVisible(target,result,effects);
 }
 bool SceneDepth::visible(const AimTarget& target) const {
     AimTarget result;
@@ -487,20 +498,32 @@ std::string SceneDepth::describe(const AimTarget& target) const {
         viewport_.MinDepth,viewport_.MaxDepth,status_.c_str());
     return text;
 }
-void SceneDepth::classify(Frame& frame, const Settings& settings) const {
-    for (auto& player : frame.players) player.visibility = Visibility::Unknown;
+void SceneDepth::classify(Frame& frame, const Settings& settings, const VisibilityEffects* effects) const {
+    for (auto& player : frame.players) {
+        player.visibility = Visibility::Unknown; player.obscuration = Obscuration::Clear;
+        if (effects && effects->flash() == FlashState::Blinded) {
+            player.visibility = Visibility::Occluded; player.obscuration = Obscuration::Flash;
+        } else if (effects && !effects->available()) player.obscuration = Obscuration::Unknown;
+    }
+    if (effects && (effects->flash() != FlashState::Clear || !effects->available())) return;
     if (!available()) return;
     const auto count = std::min<std::size_t>(frame.players.size(),128);
     for (std::size_t p = 0; p < count; ++p) {
         auto& player = frame.players[p];
         if (!player.hasPose || (!settings.teammates && player.team == frame.team) ||
             (settings.maxDistance > 0 && player.metres > settings.maxDistance)) continue;
+        bool unknownEffects = false;
         const auto classifySample = [&](Vec3 world, std::size_t joint) {
             Point screen;
             if (!project(world,matrix_,static_cast<float>(width_),static_cast<float>(height_),screen)) return false;
             AimTarget exposed;
-            if (findVisible({screen,world,player.pawn,joint,0},exposed)) {
-                player.visibility = Visibility::Visible; return true;
+            Obscuration obstruction{};
+            if (findVisible({screen,world,player.pawn,joint,0},exposed,effects,&obstruction)) {
+                player.visibility = Visibility::Visible; player.obscuration = Obscuration::Clear; return true;
+            }
+            if (obstruction == Obscuration::Unknown) unknownEffects = true;
+            else if (obstruction == Obscuration::Smoke) {
+                player.visibility = Visibility::Occluded; player.obscuration = Obscuration::Smoke;
             }
             float sceneSample{};
             if (sample(screen,sceneSample) && sceneSample > 0 && sceneSample < 1)
@@ -523,6 +546,9 @@ void SceneDepth::classify(Frame& frame, const Settings& settings) const {
                     fraction < 0.5f ? a : b)) break;
             }
             if (player.visibility == Visibility::Visible) break;
+        }
+        if (player.visibility != Visibility::Visible && unknownEffects) {
+            player.visibility = Visibility::Unknown; player.obscuration = Obscuration::Unknown;
         }
     }
 }

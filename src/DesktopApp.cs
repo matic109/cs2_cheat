@@ -14,7 +14,7 @@ namespace Cs2External
     {
         private readonly Settings settings;
         private readonly Action changed;
-        private readonly CheckBox enabled, boxes, names, health, distances, teammates, glow, colors;
+        private readonly CheckBox enabled, boxes, names, health, distances, teammates, glow, colors, streamerMode;
         private readonly NumericUpDown range;
         private readonly Label status;
         private readonly AimControls aimControls;
@@ -130,22 +130,39 @@ namespace Cs2External
                 SidebarTabs tabs = new SidebarTabs { Name = "FeatureTabs", Size = content.Size, Dock = DockStyle.Fill };
                 TabPage visuals = new TabPage("Visuals") { Name = "VisualsPage", BackColor = BackColor, ForeColor = ForeColor, Padding = Padding.Empty };
                 TabPage aim = new TabPage("Aim helper") { Name = "AimPage", BackColor = BackColor, ForeColor = ForeColor, Padding = Padding.Empty };
+                TabPage streamer = new TabPage("Streamer") { Name = "StreamerPage", BackColor = BackColor, ForeColor = ForeColor, Padding = Padding.Empty };
                 visuals.Controls.Add(visualContent);
                 aimControls = new AimControls(settings, delegate { if (!syncing) changed(); });
                 aim.Controls.Add(aimControls);
                 NavigationButton aimNavigation = new NavigationButton { Name = "AimNavigation", Text = "Aim helper", IconKind = "aim",
                     Bounds = new Rectangle(17, 112, 190, 42), Selected = true };
                 sidebar.Controls.Add(aimNavigation);
-                tabs.TabPages.AddRange(new TabPage[] { visuals, aim });
+                NavigationButton streamerNavigation = new NavigationButton { Name = "StreamerNavigation", Text = "Streamer", IconKind = "aim",
+                    Bounds = new Rectangle(17, 208, 190, 42) };
+                sidebar.Controls.Add(streamerNavigation);
+                ThemeCard streamerCard = new ThemeCard("Streamer Mode", "aim") { Bounds = new Rectangle(0, 0, 320, 160) };
+                streamerMode = Toggle(streamerCard, "Streamer Mode", "StreamerMode", 5, true);
+                streamerCard.Controls.Add(GuiTheme.Label("ESP, body glow, boxes and aim preview\nmove to the excluded overlay window.",
+                    new Rectangle(14, 45, 292, 52)));
+                streamerCard.Controls.Add(GuiTheme.Label("Aim settings and input stay unchanged.", new Rectangle(14, 116, 292, 29), true));
+                streamer.Controls.Add(streamerCard);
+                ThemeCard captureCard = new ThemeCard("Capture routing", "aim") { Bounds = new Rectangle(336, 0, 320, 215) };
+                captureCard.Controls.Add(GuiTheme.Label("Local overlay stays visible.\nUses Windows capture exclusion.", new Rectangle(14, 45, 292, 54)));
+                captureCard.Controls.Add(GuiTheme.Label("Windowed / borderless required.\nVerify with a short Medal clip.\nRuntime failures appear in the game HUD.",
+                    new Rectangle(14, 116, 292, 80), true));
+                streamer.Controls.Add(captureCard);
+                tabs.TabPages.AddRange(new TabPage[] { visuals, aim, streamer });
                 Action updateNavigation = delegate
                 {
                     bool aiming = tabs.SelectedTab == aim;
-                    aimNavigation.Selected = aiming; visualNavigation.Selected = !aiming;
-                    aimNavigation.Invalidate(); visualNavigation.Invalidate();
-                    pageTitle.Text = aiming ? "Aim helper" : "Visuals";
+                    aimNavigation.Selected = aiming; visualNavigation.Selected = tabs.SelectedTab == visuals;
+                    streamerNavigation.Selected = tabs.SelectedTab == streamer;
+                    aimNavigation.Invalidate(); visualNavigation.Invalidate(); streamerNavigation.Invalidate();
+                    pageTitle.Text = tabs.SelectedTab.Text;
                 };
                 aimNavigation.Click += delegate { tabs.SelectedTab = aim; };
                 visualNavigation.Click += delegate { tabs.SelectedTab = visuals; };
+                streamerNavigation.Click += delegate { tabs.SelectedTab = streamer; };
                 tabs.SelectedIndexChanged += delegate { updateNavigation(); };
                 tabs.SelectedTab = aim; updateNavigation();
                 content.Controls.Add(tabs);
@@ -219,6 +236,7 @@ namespace Cs2External
             settings.Teammates = teammates.Checked;
             settings.Glow = glow.Checked;
             settings.VisibilityColors = colors.Checked;
+            if (streamerMode != null) settings.StreamerMode = streamerMode.Checked;
             settings.MaxDistance = (int)range.Value;
             changed();
         }
@@ -230,6 +248,7 @@ namespace Cs2External
             names.Checked = settings.Names; health.Checked = settings.Health;
             distances.Checked = settings.Distances; teammates.Checked = settings.Teammates;
             glow.Checked = settings.Glow; colors.Checked = settings.VisibilityColors;
+            if (streamerMode != null) streamerMode.Checked = settings.StreamerMode;
             range.Value = settings.MaxDistance;
             if (aimControls != null) aimControls.Sync();
             syncing = false;
